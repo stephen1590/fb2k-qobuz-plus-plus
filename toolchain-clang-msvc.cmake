@@ -1,5 +1,6 @@
-# Clang-cl cross-compilation toolchain targeting x86_64-pc-windows-msvc
-# Requires: clang-cl, lld-link, xwin headers at ~/xwin
+# Clang-cl cross-compilation toolchain targeting x86_64-pc-windows-msvc.
+# toolchain-clang-msvc-x86.cmake uses it for 32-bit.
+# Requires: clang-cl, lld-link, xwin headers
 #
 # Usage (from repo root):
 #   cmake -B build -DCMAKE_TOOLCHAIN_FILE=toolchain-clang-msvc.cmake
@@ -11,7 +12,14 @@
 # or run: cmake -B build && cmake --build build
 
 set(CMAKE_SYSTEM_NAME Windows)
-set(CMAKE_SYSTEM_PROCESSOR x86_64)
+if(NOT DEFINED FOO_QOBUZ_ARCH)
+    set(FOO_QOBUZ_ARCH x86_64)
+    set(FOO_QOBUZ_TARGET x86_64-pc-windows-msvc)
+endif()
+set(CMAKE_SYSTEM_PROCESSOR ${FOO_QOBUZ_ARCH})
+
+# Derive repo root from this toolchain file's location
+get_filename_component(_REPO_DIR "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
 
 if(NOT DEFINED XWIN_DIR OR XWIN_DIR STREQUAL "")
     set(XWIN_DIR "${_REPO_DIR}/.deps/xwin")
@@ -23,11 +31,8 @@ set(CMAKE_RC_COMPILER  llvm-rc)
 set(CMAKE_LINKER       lld-link)
 set(CMAKE_MT           llvm-mt)
 
-set(CMAKE_C_COMPILER_TARGET   x86_64-pc-windows-msvc)
-set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)
-
-# Derive repo root from this toolchain file's location
-get_filename_component(_REPO_DIR "${CMAKE_CURRENT_LIST_FILE}" DIRECTORY)
+set(CMAKE_C_COMPILER_TARGET   ${FOO_QOBUZ_TARGET})
+set(CMAKE_CXX_COMPILER_TARGET ${FOO_QOBUZ_TARGET})
 
 # Force release-mode MSVC runtime (/MD instead of /MDd) since xwin only has msvcrt.lib
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
@@ -53,13 +58,20 @@ endforeach()
 # Using absolute path so the CMake compiler-test TUs can also find it.
 set(_FI_FLAG " /FI\"${_REPO_DIR}/compat-include-msvc/pfc_win_extras.h\"")
 
+# The force-included windows.h would define a non-constexpr GUID operator== before
+# pfc can supply its constexpr one, which pfc/guid.cpp static_asserts on.
+set(_GUID_FLAG " /D_NO_SYS_GUID_OPERATOR_EQ_=")
+
 set(CMAKE_C_FLAGS_INIT   "${_IMSVC_FLAGS}${_FI_FLAG}")
-set(CMAKE_CXX_FLAGS_INIT "${_IMSVC_FLAGS}${_FI_FLAG}")
+set(CMAKE_CXX_FLAGS_INIT "${_IMSVC_FLAGS}${_GUID_FLAG}${_FI_FLAG}")
+
+# llvm-rc takes no /imsvc, so resource scripts get the same headers as plain include dirs.
+set(CMAKE_RC_STANDARD_INCLUDE_DIRECTORIES ${MSVC_INCLUDE})
 
 # Library paths for xwin
-set(MSVC_LIB_DIR  "${XWIN_DIR}/crt/lib/x86_64")
-set(WIN_SDK_UCRT  "${XWIN_DIR}/sdk/lib/ucrt/x86_64")
-set(WIN_SDK_UM    "${XWIN_DIR}/sdk/lib/um/x86_64")
+set(MSVC_LIB_DIR  "${XWIN_DIR}/crt/lib/${FOO_QOBUZ_ARCH}")
+set(WIN_SDK_UCRT  "${XWIN_DIR}/sdk/lib/ucrt/${FOO_QOBUZ_ARCH}")
+set(WIN_SDK_UM    "${XWIN_DIR}/sdk/lib/um/${FOO_QOBUZ_ARCH}")
 
 set(CMAKE_EXE_LINKER_FLAGS_INIT
     "/libpath:\"${MSVC_LIB_DIR}\" /libpath:\"${WIN_SDK_UCRT}\" /libpath:\"${WIN_SDK_UM}\"")

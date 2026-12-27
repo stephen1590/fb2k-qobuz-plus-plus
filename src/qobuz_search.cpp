@@ -3,261 +3,30 @@
 // SPDX-FileCopyrightText: 2026 yasudaz <https://github.com/yasudaz>
 
 #include "stdafx.h"
-#include "qobuz_api.h"
+#include "common.h"
+#include "qobuz_html_view.h"
 #include "resource.h"
 
-#include <commctrl.h>
-#include <windowsx.h>
-#include <shellapi.h>
+#include <columns_ui-sdk/ui_extension.h>
 #include <gdiplus.h>
-#include "qobuz_html_view.h"
+#include <windowsx.h>
 #include <thread>
-#include <atomic>
+#include <memory>
 #include <mutex>
 #include <algorithm>
+#include <set>
 
 // GUIDs for menu registration
 static constexpr GUID guid_mainmenu_group =
     { 0x5a7b3a0c, 0x1f8e, 0x4d2b, { 0xa3, 0x51, 0x7c, 0x9e, 0x2d, 0x4b, 0x6f, 0x88 } };
 static constexpr GUID guid_cmd_search =
     { 0x8e2f1b9d, 0x4c7a, 0x4e3f, { 0xb2, 0x64, 0x1a, 0x8d, 0x5c, 0x3e, 0x7b, 0x95 } };
-static constexpr GUID guid_cmd_search_albums =
-    { 0xc4a1d7e2, 0x3b8f, 0x4c9a, { 0x85, 0x7d, 0x2f, 0x6b, 0x4e, 0x1c, 0x9a, 0x3d } };
+static constexpr GUID guid_cmd_sync =
+    { 0x47f0c6b8, 0xd215, 0x4a9e, { 0xb3, 0x7c, 0x60, 0x1e, 0x8f, 0xa9, 0x54, 0x22 } };
+static constexpr GUID guid_cmd_reports =
+    { 0xf15a83c7, 0x7e02, 0x4b94, { 0x8d, 0x6a, 0x29, 0xc0, 0x5f, 0xe7, 0x41, 0xd3 } };
 
-// ---- Playlist helpers ----------------------------------------------------
-
-// Forward declaration of advconfig accessor from qobuz_api.cpp is in qobuz_api.h
-
-static void add_tracks_to_playlist(const std::vector<QobuzTrack>& tracks, bool play_first) {
-    if (tracks.empty()) return;
-
-    pfc::list_t<metadb_handle_ptr> items;
-    auto hint_list = metadb_hint_list::create();
-
-    for (auto& t : tracks) {
-        pfc::string8 path;
-        path << "qobuz://track/" << t.id.c_str();
-        metadb_handle_ptr h;
-        metadb::get()->handle_create(h, make_playable_location(path, 0));
-        items.add_item(h);
-
-        file_info_impl info;
-        if (!t.title.empty())        info.meta_add("TITLE",        t.title.c_str());
-        if (!t.artist.empty())       info.meta_add("ARTIST",       t.artist.c_str());
-        if (!t.album_artist.empty()) info.meta_add("ALBUM ARTIST", t.album_artist.c_str());
-        if (!t.album.empty())        info.meta_add("ALBUM",        t.album.c_str());
-        if (t.track_number > 0)      info.meta_add("TRACKNUMBER",  std::to_string(t.track_number).c_str());
-        if (t.total_tracks > 0)      info.meta_add("TOTALTRACKS",  std::to_string(t.total_tracks).c_str());
-        if (t.disc_number > 0)       info.meta_add("DISCNUMBER",   std::to_string(t.disc_number).c_str());
-        if (t.total_discs > 1)       info.meta_add("TOTALDISCS",   std::to_string(t.total_discs).c_str());
-        if (!t.date.empty())         info.meta_add("DATE",         t.date.c_str());
-        if (!t.genre.empty())        info.meta_add("GENRE",        t.genre.c_str());
-        if (!t.composer.empty())     info.meta_add("COMPOSER",     t.composer.c_str());
-        if (!t.label.empty())        info.meta_add("LABEL",        t.label.c_str());
-        if (!t.isrc.empty())         info.meta_add("ISRC",         t.isrc.c_str());
-        if (!t.copyright.empty())    info.meta_add("COPYRIGHT",    t.copyright.c_str());
-        if (!t.upc.empty())          info.meta_add("UPC",          t.upc.c_str());
-        if (!t.performers.empty())   info.meta_add("PERFORMERS",   t.performers.c_str());
-
-        if (t.has_rg) {
-            pfc::string8 gain_str, peak_str;
-            gain_str << t.rg_track_gain << " dB";
-            peak_str << t.rg_track_peak;
-            info.meta_add("REPLAYGAIN_TRACK_GAIN", gain_str);
-            info.meta_add("REPLAYGAIN_TRACK_PEAK", peak_str);
-        }
-
-        info.set_length(t.duration);
-        if (t.sampling_rate > 0) info.info_set_int("samplerate", (t_int64)(t.sampling_rate * 1000.0 + 0.5));
-        if (t.bit_depth > 0)     info.info_set_int("bitspersample", t.bit_depth);
-        if (t.channels > 0)      info.info_set_int("channels", t.channels);
-        info.info_set("codec",    (int)cfg_quality().get() >= 27 ? "FLAC" : "AAC");
-        info.info_set("encoding", "lossless");
-
-        hint_list->add_hint(h, info, filestats_invalid, true);
-    }
-
-    hint_list->on_done();
-
-    auto pm = playlist_manager::get();
-    t_size pl = pm->get_active_playlist();
-    if (pl == pfc_infinite) {
-        pm->create_playlist("Qobuz", pfc_infinite, pl);
-        pl = 0;
-    }
-
-    t_size insert_pos = pm->playlist_get_item_count(pl);
-    pm->playlist_add_items(pl, items, pfc::bit_array_false());
-
-    if (play_first) {
-        pm->set_active_playlist(pl);
-        playback_control::get()->play_start(playback_control::track_command_settrack);
-        pm->playlist_execute_default_action(pl, insert_pos);
-    }
-}
-
-// ---- Search dialog -------------------------------------------------------
-
-// WM_APP messages for cross-thread communication
-#define WM_SEARCH_RESULTS  (WM_APP + 1)  // LPARAM = new std::vector<QobuzTrack>*
-#define WM_SEARCH_ALBUMS   (WM_APP + 2)  // LPARAM = new std::vector<QobuzAlbum>*
-#define WM_SEARCH_STATUS   (WM_APP + 3)  // LPARAM = new std::string* (status text)
-#define WM_SEARCH_ERROR    (WM_APP + 4)  // LPARAM = new std::string* (error text)
-#define WM_ALBUM_DETAILS   (WM_APP + 5)  // LPARAM = new QobuzAlbumDetails*
-#define WM_TRACK_DETAILS   (WM_APP + 6)  // LPARAM = new QobuzTrackDetails*
-#define WM_ART_LOADED      (WM_APP + 7)  // LPARAM = new std::string* (raw image data)
-
-struct SearchState {
-    HWND  hwnd        = nullptr;
-    std::atomic<bool> cancel { false };
-};
-
-// Shared state for the single open search dialog (there can only be one)
-static SearchState g_search_state;
-static HWND        g_search_hwnd = nullptr;
-
-// Column indices for track list
-enum TrackCol { COL_TITLE=0, COL_ARTIST, COL_ALBUM, COL_DURATION, COL_HIRES, COL_QUALITY, COL_DATE, COL_ID };
-enum AlbumCol { COL_A_TITLE=0, COL_A_ARTIST, COL_A_TRACKS, COL_A_YEAR, COL_A_HIRES, COL_A_QUALITY, COL_A_ID };
-
-enum SearchMode { MODE_TRACKS, MODE_ALBUMS };
-
-struct DialogData {
-    SearchMode mode = MODE_ALBUMS;
-    bool filter_hires = false;
-    std::vector<QobuzTrack>  raw_track_results;
-    std::vector<QobuzAlbum>  raw_album_results;
-    std::vector<QobuzTrack>  track_results;
-    std::vector<QobuzAlbum>  album_results;
-    // For album-drill-down: current album_id being expanded
-    std::string expand_album_id;
-
-    int sort_column = -1;
-    bool sort_ascending = true;
-};
-
-static int calc_col_width(HWND lv, int char_count) {
-    HDC hdc = GetDC(lv);
-    if (!hdc) return char_count * 8 + 16;
-    HFONT hFont = (HFONT)SendMessageW(lv, WM_GETFONT, 0, 0);
-    HFONT hOldFont = nullptr;
-    if (hFont) hOldFont = (HFONT)SelectObject(hdc, hFont);
-
-    TEXTMETRICW tm = {};
-    GetTextMetricsW(hdc, &tm);
-    SIZE szZero = {};
-    GetTextExtentPoint32W(hdc, L"0", 1, &szZero);
-    int char_w = (std::max)((int)tm.tmAveCharWidth, (int)szZero.cx);
-    if (char_w <= 0) char_w = 8;
-
-    if (hOldFont) SelectObject(hdc, hOldFont);
-    ReleaseDC(lv, hdc);
-
-    return char_w * char_count + 16;
-}
-
-static void setup_track_columns(HWND lv) {
-    ListView_DeleteAllItems(lv);
-    while (ListView_DeleteColumn(lv, 0)) {}
-
-    auto add_col = [&](const wchar_t* name, int width) {
-        LVCOLUMNW col = {};
-        col.mask    = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-        col.fmt     = LVCFMT_LEFT;
-        col.cx      = width;
-        col.pszText = (LPWSTR)name;
-        ListView_InsertColumn(lv, ListView_GetHeader(lv) ? Header_GetItemCount(ListView_GetHeader(lv)) : 0, &col);
-    };
-    add_col(L"Title",    calc_col_width(lv, 30));
-    add_col(L"Artist",   calc_col_width(lv, 20));
-    add_col(L"Album",    calc_col_width(lv, 20));
-    add_col(L"Duration", calc_col_width(lv, 8));
-    add_col(L"Hi-Res",   calc_col_width(lv, 6));
-    add_col(L"Quality",  calc_col_width(lv, 10));
-    add_col(L"Date",     calc_col_width(lv, 10));
-    add_col(L"ID",       0);  // Hidden: used to retrieve track id
-}
-
-static void setup_album_columns(HWND lv) {
-    ListView_DeleteAllItems(lv);
-    while (ListView_DeleteColumn(lv, 0)) {}
-
-    auto add_col = [&](const wchar_t* name, int width) {
-        LVCOLUMNW col = {};
-        col.mask    = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-        col.fmt     = LVCFMT_LEFT;
-        col.cx      = width;
-        col.pszText = (LPWSTR)name;
-        ListView_InsertColumn(lv, Header_GetItemCount(ListView_GetHeader(lv)), &col);
-    };
-    add_col(L"Title",   calc_col_width(lv, 30));
-    add_col(L"Artist",  calc_col_width(lv, 20));
-    add_col(L"Tracks",  calc_col_width(lv, 6));
-    add_col(L"Year",    calc_col_width(lv, 4));
-    add_col(L"Hi-Res",  calc_col_width(lv, 6));
-    add_col(L"Quality", calc_col_width(lv, 10));
-    add_col(L"ID",      0);
-}
-
-static void update_header_sort_icon(HWND lv, int sort_col, bool ascending) {
-    HWND header = ListView_GetHeader(lv);
-    if (!header) return;
-
-    int count = Header_GetItemCount(header);
-    for (int i = 0; i < count; ++i) {
-        HDITEMW hdi = {};
-        hdi.mask = HDI_FORMAT;
-        Header_GetItem(header, i, &hdi);
-
-        hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
-        if (i == sort_col) hdi.fmt |= ascending ? HDF_SORTUP : HDF_SORTDOWN;
-        Header_SetItem(header, i, &hdi);
-    }
-}
-
-// Utility: UTF-8 → wchar_t for ListView text
-static std::wstring to_wide(const std::string& s) {
-    if (s.empty()) return {};
-    pfc::stringcvt::string_wide_from_utf8 cvt(s.c_str());
-    return std::wstring(cvt.get_ptr());
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring out(n, 0);
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), n);
-    return out;
-}
-
-static void set_lv_item_text(HWND lv, int row, int col, const std::wstring& text) {
-    LVITEMW item = {};
-    item.mask      = LVIF_TEXT;
-    item.iItem     = row;
-    item.iSubItem  = col;
-    item.pszText   = (LPWSTR)text.c_str();
-    if (col == 0)
-        ListView_InsertItem(lv, &item);
-    else
-        ListView_SetItem(lv, &item);
-}
-
-static std::wstring format_duration(double secs) {
-    int s = (int)secs;
-    wchar_t buf[32];
-    _snwprintf_s(buf, 32, L"%d:%02d", s / 60, s % 60);
-    return buf;
-}
-
-static std::wstring format_quality_str(int bit_depth, double sampling_rate) {
-    if (bit_depth == 0 || sampling_rate == 0.0) return L"";
-    wchar_t buf[32];
-    if (sampling_rate == std::floor(sampling_rate))
-        _snwprintf_s(buf, 32, L"%dbit/%.0fkHz", bit_depth, sampling_rate);
-    else
-        _snwprintf_s(buf, 32, L"%dbit/%.1fkHz", bit_depth, sampling_rate);
-    return buf;
-}
-
-static std::wstring format_quality(const QobuzTrack& t) {
-    return format_quality_str(t.bit_depth, t.sampling_rate);
-}
+#define WM_ART_LOADED (WM_APP + 1)  // LPARAM = new std::string* (raw image data)
 
 // ---- GDI+ Image Helpers --------------------------------------------------
 
@@ -319,170 +88,25 @@ static void draw_bitmap_fitted(HDC hdc, Gdiplus::Bitmap* bmp, const RECT& rcDest
     g.DrawImage(bmp, drawX, drawY, drawW, drawH);
 }
 
-static void populate_tracks(HWND lv, const std::vector<QobuzTrack>& tracks) {
-    ListView_DeleteAllItems(lv);
-    int row = 0;
-    for (auto& t : tracks) {
-        set_lv_item_text(lv, row, COL_TITLE,    to_wide(t.title));
-        set_lv_item_text(lv, row, COL_ARTIST,   to_wide(t.artist));
-        set_lv_item_text(lv, row, COL_ALBUM,    to_wide(t.album));
-        set_lv_item_text(lv, row, COL_DURATION, format_duration(t.duration));
-        set_lv_item_text(lv, row, COL_HIRES,    (t.bit_depth > 16 || t.sampling_rate > 44.1) ? L"Hi-Res" : L"");
-        set_lv_item_text(lv, row, COL_QUALITY,  format_quality(t));
-        set_lv_item_text(lv, row, COL_DATE,     to_wide(t.date));
-        set_lv_item_text(lv, row, COL_ID,       to_wide(t.id));
-        ++row;
-    }
+// Downloads a cover and posts it to the window as WM_ART_LOADED.
+static void load_cover(HWND window, const std::string& url) {
+    std::thread([url, window]() {
+        try {
+            auto* data = new std::string(download_cover(url));
+            if (!PostMessageW(window, WM_ART_LOADED, 0, (LPARAM)data)) delete data;
+        } catch (...) {}
+    }).detach();
 }
 
-static void populate_albums(HWND lv, const std::vector<QobuzAlbum>& albums) {
-    ListView_DeleteAllItems(lv);
-    int row = 0;
-    for (auto& a : albums) {
-        set_lv_item_text(lv, row, COL_A_TITLE,  to_wide(a.title));
-        set_lv_item_text(lv, row, COL_A_ARTIST, to_wide(a.artist));
-        wchar_t cnt[16]; _snwprintf_s(cnt, 16, L"%d", a.tracks_count);
-        set_lv_item_text(lv, row, COL_A_TRACKS, cnt);
-        wchar_t yr[16] = {}; if (a.year > 0) _snwprintf_s(yr, 16, L"%d", a.year);
-        set_lv_item_text(lv, row, COL_A_YEAR,   yr);
-        set_lv_item_text(lv, row, COL_A_HIRES,  (a.bit_depth > 16 || a.sampling_rate > 44.1) ? L"Hi-Res" : L"");
-        set_lv_item_text(lv, row, COL_A_QUALITY, format_quality_str(a.bit_depth, a.sampling_rate));
-        set_lv_item_text(lv, row, COL_A_ID,     to_wide(a.id));
-        ++row;
-    }
+// Takes over what WM_ART_LOADED brought.
+static void show_loaded(Gdiplus::Bitmap*& shown, std::string* data) {
+    delete shown;
+    shown = load_bitmap_from_memory(data->data(), data->size());
+    delete data;
 }
 
-// Get the track ID at a given listview row (stored in the hidden ID column)
-static std::string get_lv_track_id(HWND lv, int row) {
-    wchar_t buf[64] = {};
-    LVITEMW item = {};
-    item.mask      = LVIF_TEXT;
-    item.iItem     = row;
-    item.iSubItem  = COL_ID;
-    item.pszText   = buf;
-    item.cchTextMax = (int)std::size(buf);
-    ListView_GetItem(lv, &item);
-    // Convert back to UTF-8
-    pfc::stringcvt::string_utf8_from_wide cvt(buf);
-    return cvt.get_ptr();
-}
-
-static std::string get_lv_album_id(HWND lv, int row) {
-    wchar_t buf[256] = {};
-    LVITEMW item = {};
-    item.mask       = LVIF_TEXT;
-    item.iItem      = row;
-    item.iSubItem   = COL_A_ID;
-    item.pszText    = buf;
-    item.cchTextMax = (int)std::size(buf);
-    ListView_GetItem(lv, &item);
-    pfc::stringcvt::string_utf8_from_wide cvt(buf);
-    return cvt.get_ptr();
-    char narrow[256] = {};
-    WideCharToMultiByte(CP_UTF8, 0, buf, -1, narrow, sizeof(narrow), nullptr, nullptr);
-    return narrow;
-}
-
-static bool is_hires(const QobuzTrack& t) {
-    return t.bit_depth > 16 || t.sampling_rate > 44.1;
-}
-
-static bool is_hires(const QobuzAlbum& a) {
-    return a.bit_depth > 16 || a.sampling_rate > 44.1;
-}
-
-static void sort_and_refresh_tracks(HWND hwnd, DialogData* dd) {
-    if (!dd) return;
-    HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-    dd->track_results.clear();
-    for (const auto& t : dd->raw_track_results) {
-        if (!dd->filter_hires || is_hires(t)) {
-            dd->track_results.push_back(t);
-        }
-    }
-
-    if (dd->sort_column >= 0) {
-        auto col = dd->sort_column;
-        auto asc = dd->sort_ascending;
-        std::stable_sort(dd->track_results.begin(), dd->track_results.end(), [col, asc](const QobuzTrack& a, const QobuzTrack& b) {
-            int cmp = 0;
-            if (col == COL_TITLE) cmp = _stricmp(a.title.c_str(), b.title.c_str());
-            else if (col == COL_ARTIST) cmp = _stricmp(a.artist.c_str(), b.artist.c_str());
-            else if (col == COL_ALBUM) cmp = _stricmp(a.album.c_str(), b.album.c_str());
-            else if (col == COL_DURATION) cmp = (a.duration < b.duration) ? -1 : (a.duration > b.duration ? 1 : 0);
-            else if (col == COL_HIRES) {
-                bool a_hr = is_hires(a);
-                bool b_hr = is_hires(b);
-                cmp = (a_hr == b_hr) ? 0 : (a_hr ? 1 : -1);
-            }
-            else if (col == COL_QUALITY) {
-                if (a.bit_depth != b.bit_depth) cmp = a.bit_depth < b.bit_depth ? -1 : 1;
-                else cmp = (a.sampling_rate < b.sampling_rate) ? -1 : (a.sampling_rate > b.sampling_rate ? 1 : 0);
-            }
-            else if (col == COL_DATE) cmp = _stricmp(a.date.c_str(), b.date.c_str());
-
-            if (cmp == 0) return false;
-            return asc ? (cmp < 0) : (cmp > 0);
-        });
-    }
-
-    populate_tracks(lv, dd->track_results);
-    update_header_sort_icon(lv, dd->sort_column, dd->sort_ascending);
-
-    wchar_t status[64];
-    _snwprintf_s(status, 64, L"%d track(s) found.", (int)dd->track_results.size());
-    SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, status);
-}
-
-static void sort_and_refresh_albums(HWND hwnd, DialogData* dd) {
-    if (!dd) return;
-    HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-    dd->album_results.clear();
-    for (const auto& a : dd->raw_album_results) {
-        if (!dd->filter_hires || is_hires(a)) {
-            dd->album_results.push_back(a);
-        }
-    }
-
-    if (dd->sort_column >= 0) {
-        auto col = dd->sort_column;
-        auto asc = dd->sort_ascending;
-        std::stable_sort(dd->album_results.begin(), dd->album_results.end(), [col, asc](const QobuzAlbum& a, const QobuzAlbum& b) {
-            int cmp = 0;
-            if (col == COL_A_TITLE) cmp = _stricmp(a.title.c_str(), b.title.c_str());
-            else if (col == COL_A_ARTIST) cmp = _stricmp(a.artist.c_str(), b.artist.c_str());
-            else if (col == COL_A_TRACKS) cmp = (a.tracks_count < b.tracks_count) ? -1 : (a.tracks_count > b.tracks_count ? 1 : 0);
-            else if (col == COL_A_YEAR) cmp = (a.year < b.year) ? -1 : (a.year > b.year ? 1 : 0);
-            else if (col == COL_A_HIRES) {
-                bool a_hr = is_hires(a);
-                bool b_hr = is_hires(b);
-                cmp = (a_hr == b_hr) ? 0 : (a_hr ? 1 : -1);
-            }
-            else if (col == COL_A_QUALITY) {
-                if (a.bit_depth != b.bit_depth) cmp = a.bit_depth < b.bit_depth ? -1 : 1;
-                else cmp = (a.sampling_rate < b.sampling_rate) ? -1 : (a.sampling_rate > b.sampling_rate ? 1 : 0);
-            }
-
-            if (cmp == 0) return false;
-            return asc ? (cmp < 0) : (cmp > 0);
-        });
-    }
-
-    populate_albums(lv, dd->album_results);
-    update_header_sort_icon(lv, dd->sort_column, dd->sort_ascending);
-
-    wchar_t status[64];
-    _snwprintf_s(status, 64, L"%d album(s) found.", (int)dd->album_results.size());
-    SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, status);
-}
-
-static void apply_filter_and_refresh(HWND hwnd, DialogData* dd) {
-    if (!dd) return;
-    if (dd->mode == MODE_TRACKS) {
-        sort_and_refresh_tracks(hwnd, dd);
-    } else {
-        sort_and_refresh_albums(hwnd, dd);
-    }
+static void run_dialog(int id, HWND parent, DLGPROC proc, void* state) {
+    DialogBoxParamW(core_api::get_my_instance(), MAKEINTRESOURCEW(id), parent, proc, (LPARAM)state);
 }
 
 // ---- Art Viewer Dialog Proc ---------------------------------------------
@@ -491,7 +115,14 @@ struct ArtViewerState {
     std::string title;
     std::string cover_url;
     Gdiplus::Bitmap* bmp = nullptr;
+    fb2k::CCoreDarkModeHooks dark_mode;
 };
+
+// Shows around a cover that is not square, and until it has loaded.
+static void fill_like_dialog(HWND dialog, const DRAWITEMSTRUCT& item) {
+    auto brush = (HBRUSH)SendMessageW(dialog, WM_CTLCOLORSTATIC, (WPARAM)item.hDC, (LPARAM)item.hwndItem);
+    FillRect(item.hDC, &item.rcItem, brush ? brush : GetSysColorBrush(COLOR_BTNFACE));
+}
 
 static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<ArtViewerState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -501,6 +132,7 @@ static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         state = reinterpret_cast<ArtViewerState*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
         if (!state) return TRUE;
+        state->dark_mode.AddDialogWithControls(hwnd);
 
         std::wstring wtitle = L"Album Art";
         if (!state->title.empty()) {
@@ -509,17 +141,7 @@ static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         SetWindowTextW(hwnd, wtitle.c_str());
 
         if (!state->cover_url.empty()) {
-            std::string url = state->cover_url;
-            HWND hwnd_copy = hwnd;
-            std::thread([url, hwnd_copy]() {
-                try {
-                    std::string data = g_qobuz_api.download_url(url.c_str());
-                    if (!data.empty()) {
-                        auto* heap_data = new std::string(std::move(data));
-                        PostMessageW(hwnd_copy, WM_ART_LOADED, 0, (LPARAM)heap_data);
-                    }
-                } catch (...) {}
-            }).detach();
+            load_cover(hwnd, state->cover_url);
         }
         return TRUE;
     }
@@ -527,9 +149,7 @@ static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_ART_LOADED: {
         auto* data = reinterpret_cast<std::string*>(lParam);
         if (state && data) {
-            delete state->bmp;
-            state->bmp = load_bitmap_from_memory(data->data(), data->size());
-            delete data;
+            show_loaded(state->bmp, data);
             InvalidateRect(hwnd, NULL, TRUE);
         }
         return 0;
@@ -538,7 +158,7 @@ static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (dis->CtlID == IDC_ART_VIEWER_IMAGE) {
-            FillRect(dis->hDC, &dis->rcItem, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            fill_like_dialog(hwnd, *dis);
             if (state && state->bmp) {
                 draw_bitmap_fitted(dis->hDC, state->bmp, dis->rcItem);
             }
@@ -575,23 +195,43 @@ static INT_PTR CALLBACK ArtViewerDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     return FALSE;
 }
 
-static void show_album_art_window(HWND parent, const std::string& title, const std::string& cover_url) {
-    if (cover_url.empty()) {
-        popup_message::g_show("Cover art URL is not available.", "Qobuz", popup_message::icon_information);
-        return;
-    }
-    ArtViewerState state;
-    state.title = title;
-    state.cover_url = cover_url;
-    DialogBoxParamW(core_api::get_my_instance(),
-                    MAKEINTRESOURCEW(IDD_QOBUZ_ART_VIEWER),
-                    parent, ArtViewerDlgProc, (LPARAM)&state);
+void show_art_window(HWND parent, const std::string& title, const std::string& cover_url) {
+    ArtViewerState state{ title, cover_url };
+    run_dialog(IDD_QOBUZ_ART_VIEWER, parent, ArtViewerDlgProc, &state);
+}
+
+// ---- Lists of tracks and albums ------------------------------------------
+
+static void set_lv_item_text(HWND lv, int row, int col, const std::wstring& text) {
+    LVITEMW item = {};
+    item.mask      = LVIF_TEXT;
+    item.iItem     = row;
+    item.iSubItem  = col;
+    item.pszText   = (LPWSTR)text.c_str();
+    if (col == 0)
+        ListView_InsertItem(lv, &item);
+    else
+        ListView_SetItem(lv, &item);
+}
+
+// Where to open the menu of a list. The keyboard's menu key gives no position, so it goes under the selected row.
+static POINT menu_position(HWND list, LPARAM lp) {
+    if (lp != -1) return { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    const int selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    ListView_EnsureVisible(list, selected, FALSE);
+    RECT row = {};
+    ListView_GetItemRect(list, selected, &row, LVIR_LABEL);
+    POINT at = { row.left, row.bottom };
+    ClientToScreen(list, &at);
+    return at;
+}
+
+static std::optional<QobuzTrack> selected_row(HWND list, const std::vector<QobuzTrack>& rows) {
+    const int row = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    return row < 0 || row >= (int)rows.size() ? std::nullopt : std::optional(rows[row]);
 }
 
 // ---- Album Details Dialog Proc -------------------------------------------
-
-// Modular switch: set to 1 for HTML web view overlay, 0 to easily disable and use native edit control
-#define ENABLE_HTML_DESCRIPTION 1
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -601,6 +241,36 @@ static inline POINT dlu_to_px(HWND hwnd, int dluX, int dluY) {
     RECT rc = { 0, 0, dluX, dluY };
     MapDialogRect(hwnd, &rc);
     return { rc.right, rc.bottom };
+}
+
+// Places the buttons along the bottom edge with the status line above them, in as many rows as they need.
+// Returns where the status line starts.
+static int place_action_row(HWND hwnd, const std::vector<int>& buttons) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    const POINT margin = dlu_to_px(hwnd, 10, 10), gap = dlu_to_px(hwnd, 4, 4), padding = dlu_to_px(hwnd, 12, 10);
+    const int height = dlu_to_px(hwnd, 0, 16).y, width = (std::max)(1, (int)(client.right - 2 * margin.x));
+
+    HDC dc = GetDC(hwnd);
+    HGDIOBJ previous = SelectObject(dc, (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0));
+    std::vector<FlowItem> items;
+    for (int id : buttons) {
+        wchar_t text[64] = {};
+        GetDlgItemTextW(hwnd, id, text, 64);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, text, (int)wcslen(text), &size);
+        items.push_back({ (int)(size.cx + padding.x), 0 });
+    }
+    SelectObject(dc, previous);
+    ReleaseDC(hwnd, dc);
+
+    const auto cells = flow(items, width, gap.x);
+    const int rows = cells.back().row + 1, top = client.bottom - margin.y - rows * height - (rows - 1) * gap.y;
+    for (size_t i = 0; i < buttons.size(); ++i)
+        MoveWindow(GetDlgItem(hwnd, buttons[i]), margin.x + cells[i].x, top + cells[i].row * (height + gap.y), cells[i].width, height, TRUE);
+    const int status_top = top - gap.y - padding.y;
+    MoveWindow(GetDlgItem(hwnd, IDC_STATUS_TEXT), margin.x, status_top, width, padding.y, TRUE);
+    return status_top;
 }
 
 static std::string strip_html_tags(const std::string& input) {
@@ -673,86 +343,99 @@ static std::string strip_html_tags(const std::string& input) {
     return cleaned;
 }
 
+static std::wstring format_specs(const QobuzTrack& item) {
+    std::wstring specs = format_quality_str(item.bit_depth, item.sampling_rate);
+    if (specs.empty()) return specs;
+    if (item.channels > 0) specs += item.channels == 1 ? L" Mono" : item.channels == 2 ? L" Stereo" : L" Multi-ch";
+    if (is_hires(item)) specs += L" (Hi-Res)";
+    return specs;
+}
+
 struct AlbumDetailsDlgState {
-    QobuzAlbumDetails* details = nullptr;
+    const nlohmann::json& reply;
+    QobuzTrack         item = album_from_json(reply);
+    std::vector<QobuzTrack> tracks = tracks_of_album(reply);
+    fb2k::CCoreDarkModeHooks dark_mode;
     Gdiplus::Bitmap*   art_bmp = nullptr;
-#if ENABLE_HTML_DESCRIPTION
     HWND               hHtmlHost = nullptr;
-#endif
 };
+
+// The part of the window's screen that the taskbar leaves free
+static RECT free_screen(HWND hwnd) {
+    MONITORINFO screen = { sizeof(screen) };
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &screen);
+    return screen.rcWork;
+}
 
 static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* state = reinterpret_cast<AlbumDetailsDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
     switch (msg) {
     case WM_INITDIALOG: {
-        auto* details = reinterpret_cast<QobuzAlbumDetails*>(lParam);
-        state = new AlbumDetailsDlgState();
-        state->details = details;
+        state = reinterpret_cast<AlbumDetailsDlgState*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
-        if (!details) return TRUE;
+        name_action_buttons(hwnd);
+        state->dark_mode.AddDialogWithControls(hwnd);
+        const nlohmann::json& album = state->reply;
+        const QobuzTrack& item = state->item;
+        auto show = [hwnd](int control, const std::string& text) { SetDlgItemTextW(hwnd, control, to_wide(text).c_str()); };
 
-        // Title (with subtitle if present)
-        std::string full_title = details->title;
-        if (!details->subtitle.empty()) {
-            full_title += " (" + details->subtitle + ")";
-        }
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_TITLE, to_wide(full_title).c_str());
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_ARTIST, to_wide(details->artist).c_str());
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_COMPOSER, to_wide(details->composer).c_str());
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_LABEL, to_wide(details->label).c_str());
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_GENRE, to_wide(details->genre).c_str());
+        const std::string subtitle = jstr(album, "subtitle");
+        show(IDC_ALBUM_INFO_TITLE, subtitle.empty() ? item.album : item.album + " (" + subtitle + ")");
+        show(IDC_ALBUM_INFO_ARTIST, item.artist);
+        show(IDC_ALBUM_INFO_COMPOSER, jstr_nested(album, "composer", "name"));
+        show(IDC_ALBUM_INFO_LABEL, item.label);
+        show(IDC_ALBUM_INFO_GENRE, item.genre);
+        show(IDC_ALBUM_INFO_UPC, item.upc);
+        show(IDC_ALBUM_INFO_COPYRIGHT, item.copyright);
 
-        // Release date
-        std::string rel_date = details->release_date_original;
-        if (rel_date.empty()) rel_date = details->release_date_stream;
-        if (!details->release_type.empty()) {
-            if (!rel_date.empty()) rel_date += " ";
-            rel_date += "[" + details->release_type + "]";
-        }
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_RELEASE_DATE, to_wide(rel_date).c_str());
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_UPC, to_wide(details->upc).c_str());
+        std::string released = jstr(album, "release_date_original"), type = jstr(album, "release_type");
+        if (released.empty()) released = jstr(album, "release_date_stream");
+        if (type.empty()) type = jstr(album, "product_type");
+        if (!type.empty()) released += (released.empty() ? "[" : " [") + type + "]";
+        show(IDC_ALBUM_INFO_RELEASE_DATE, released);
 
-        // Audio specifications
-        std::wstring specs = format_quality_str(details->bit_depth, details->sampling_rate);
-        if (details->channels > 0) {
-            specs += (details->channels == 1) ? L" Mono" : (details->channels == 2) ? L" Stereo" : L" Multi-ch";
-        }
-        if (details->hires) {
-            specs += L" (Hi-Res)";
-        }
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_SPECS, specs.c_str());
+        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_SPECS, format_specs(item).c_str());
 
-        // Volume (tracks / discs / duration)
-        std::wstring vol_str = std::to_wstring(details->tracks_count) + L" track" + (details->tracks_count != 1 ? L"s" : L"");
-        if (details->media_count > 1) {
-            vol_str += L" (" + std::to_wstring(details->media_count) + L" discs)";
-        }
-        if (details->duration > 0.0) {
-            vol_str += L" - " + format_duration(details->duration);
-        }
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_TRACKS_DUR, vol_str.c_str());
+        std::wstring volume = to_wide(count_of(item.total_tracks, "track"));
+        if (item.total_discs > 1) volume += L" (" + std::to_wstring(item.total_discs) + L" discs)";
+        if (item.duration > 0.0) volume += L" - " + format_duration(item.duration);
+        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_TRACKS_DUR, volume.c_str());
 
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_COPYRIGHT, to_wide(details->copyright).c_str());
-
-        // Credits / Performers
-        std::string credits_str;
-        for (const auto& ar : details->artists_roles) {
-            credits_str += ar.name;
-            if (!ar.roles.empty()) {
-                credits_str += " (" + ar.roles + ")";
+        std::string credits;
+        if (const auto artists = album.find("artists"); artists != album.end() && artists->is_array())
+            for (const auto& artist : *artists) {
+                if (!artist.is_object() || jstr(artist, "name").empty()) continue;
+                std::string roles;
+                if (const auto list = artist.find("roles"); list != artist.end() && list->is_array())
+                    for (const auto& role : *list)
+                        if (role.is_string()) roles += (roles.empty() ? "" : ", ") + role.get<std::string>();
+                credits += jstr(artist, "name") + (roles.empty() ? "" : " (" + roles + ")") + "\r\n";
             }
-            credits_str += "\r\n";
+        show(IDC_ALBUM_INFO_CREDITS, credits);
+
+        HWND list = GetDlgItem(hwnd, IDC_ALBUM_INFO_TRACKS);
+        ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        for (const wchar_t* name : { L"#", L"Title", L"Artist", L"Duration" }) {
+            LVCOLUMNW column = { LVCF_TEXT };
+            column.pszText = (LPWSTR)name;
+            ListView_InsertColumn(list, Header_GetItemCount(ListView_GetHeader(list)), &column);
         }
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_CREDITS, to_wide(credits_str).c_str());
+        for (int row = 0; row < (int)state->tracks.size(); ++row) {
+            const QobuzTrack& track = state->tracks[row];
+            set_lv_item_text(list, row, 0, to_wide(place_on_album(track)));
+            set_lv_item_text(list, row, 1, to_wide(track.title));
+            set_lv_item_text(list, row, 2, to_wide(track.artist));
+            set_lv_item_text(list, row, 3, format_duration(track.duration));
+        }
 
-        // Description / Review: Set clean plain text to standard EDIT control
-        std::string plain_desc = strip_html_tags(details->description);
-        SetDlgItemTextW(hwnd, IDC_ALBUM_INFO_DESC, to_wide(plain_desc).c_str());
+        const std::string description = jstr(album, "description");
+        show(IDC_ALBUM_INFO_DESC, strip_html_tags(description));
 
-#if ENABLE_HTML_DESCRIPTION
+        if (description.empty()) ShowWindow(GetDlgItem(hwnd, IDC_ALBUM_INFO_DESC), SW_HIDE);
+
         // Dynamically create HTML host window overlaid over the EDIT control
-        if (!details->description.empty()) {
+        if (!description.empty()) {
             HWND hDesc = GetDlgItem(hwnd, IDC_ALBUM_INFO_DESC);
             if (hDesc) {
                 RECT rc = {};
@@ -774,38 +457,31 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
                     nullptr
                 );
 
-                if (hHtml) {
+                if (hHtml && SendMessageW(hHtml, WM_HTMLVIEW_SETHTML, 0, (LPARAM)description.c_str())) {
                     state->hHtmlHost = hHtml;
-                    SendMessageW(hHtml, WM_HTMLVIEW_SETHTML, 0, (LPARAM)details->description.c_str());
                     ShowWindow(hDesc, SW_HIDE);
+                } else if (hHtml) {
+                    DestroyWindow(hHtml);
                 }
             }
         }
-#endif
 
         // Cover art download
-        if (!details->cover_url.empty()) {
-            std::string url = details->cover_url;
-            HWND hwnd_copy = hwnd;
-            std::thread([url, hwnd_copy]() {
-                try {
-                    std::string data = g_qobuz_api.download_url(url.c_str());
-                    if (!data.empty()) {
-                        auto* heap_data = new std::string(std::move(data));
-                        PostMessageW(hwnd_copy, WM_ART_LOADED, 0, (LPARAM)heap_data);
-                    }
-                } catch (...) {}
-            }).detach();
+        if (!item.cover_url.empty()) {
+            load_cover(hwnd, item.cover_url);
         } else {
-            EnableWindow(GetDlgItem(hwnd, IDC_ALBUM_INFO_ART_BTN), FALSE);
+            EnableWindow(GetDlgItem(hwnd, IDC_ACTION_ART), FALSE);
         }
 
-        if (details->url.empty()) {
-            EnableWindow(GetDlgItem(hwnd, IDC_ALBUM_INFO_WEB_BTN), FALSE);
-        }
+        // At high scaling the window can be larger than the screen, which would put the buttons out of reach
+        RECT rc = {};
+        GetWindowRect(hwnd, &rc);
+        const RECT screen = free_screen(hwnd);
+        const LONG width = (std::min)(rc.right - rc.left, screen.right - screen.left), height = (std::min)(rc.bottom - rc.top, screen.bottom - screen.top);
+        SetWindowPos(hwnd, nullptr, (std::max)(screen.left, (std::min)(rc.left, screen.right - width)),
+                     (std::max)(screen.top, (std::min)(rc.top, screen.bottom - height)), width, height, SWP_NOZORDER | SWP_NOACTIVATE);
 
         // Trigger initial layout
-        RECT rc = {};
         GetClientRect(hwnd, &rc);
         SendMessageW(hwnd, WM_SIZE, 0, MAKELPARAM(rc.right, rc.bottom));
 
@@ -815,9 +491,7 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
     case WM_ART_LOADED: {
         auto* data = reinterpret_cast<std::string*>(lParam);
         if (state && data) {
-            delete state->art_bmp;
-            state->art_bmp = load_bitmap_from_memory(data->data(), data->size());
-            delete data;
+            show_loaded(state->art_bmp, data);
             HWND hArt = GetDlgItem(hwnd, IDC_ALBUM_INFO_ART);
             if (hArt) InvalidateRect(hArt, NULL, TRUE);
         }
@@ -827,7 +501,7 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
     case WM_DRAWITEM: {
         auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
         if (dis->CtlID == IDC_ALBUM_INFO_ART) {
-            FillRect(dis->hDC, &dis->rcItem, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            fill_like_dialog(hwnd, *dis);
             if (state && state->art_bmp) {
                 draw_bitmap_fitted(dis->hDC, state->art_bmp, dis->rcItem);
             }
@@ -847,24 +521,34 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
         return 0;
     }
 
+    case WM_GETMINMAXINFO: {
+        // Room for the details, some tracks and some of the review, but never more than the screen, or the buttons would be out of reach
+        RECT window, client;
+        GetWindowRect(hwnd, &window);
+        GetClientRect(hwnd, &client);
+        const RECT screen = free_screen(hwnd);
+        const POINT least = dlu_to_px(hwnd, 480, 340);
+        reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {
+            (std::min)(least.x + (window.right - window.left) - client.right, screen.right - screen.left),
+            (std::min)(least.y + (window.bottom - window.top) - client.bottom, screen.bottom - screen.top) };
+        return 0;
+    }
+
     case WM_SIZE: {
         int cx = LOWORD(lParam);
         int cy = HIWORD(lParam);
-        if (cx <= 0 || cy <= 0) return 0;
+        if (!state || cx <= 0 || cy <= 0) return 0;
 
         // DLU conversion measurements using the dialog's current DPI font context
         POINT ptMargin   = dlu_to_px(hwnd, 10, 10);
-        POINT ptRow      = dlu_to_px(hwnd, 55, 18);   // lblW: 55 DLU, rowPitch: 18 DLU
+        POINT ptRow      = dlu_to_px(hwnd, 55, 16);   // lblW: 55 DLU, rowPitch: 16 DLU
         POINT ptEditH    = dlu_to_px(hwnd, 0, 14);    // editH: 14 DLU
         POINT ptLblH     = dlu_to_px(hwnd, 0, 10);    // lblH: 10 DLU
         POINT ptBtnH     = dlu_to_px(hwnd, 0, 16);    // buttonH: 16 DLU
         POINT ptGap      = dlu_to_px(hwnd, 6, 6);
         POINT ptLeftW    = dlu_to_px(hwnd, 150, 0);   // base left pane width
-        POINT ptBtnPlay  = dlu_to_px(hwnd, 85, 0);    // Add to Playlist button width
-        POINT ptBtnWeb   = dlu_to_px(hwnd, 75, 0);    // Open in Web button width
-        POINT ptBtnClose = dlu_to_px(hwnd, 55, 0);    // Close button width
         POINT ptBtnArt   = dlu_to_px(hwnd, 85, 0);    // Show Album Art button width
-        POINT ptMinDesc  = dlu_to_px(hwnd, 0, 40);    // minimum review area height
+        POINT ptMinDesc  = dlu_to_px(hwnd, 0, 40);    // review area height the track list leaves free
         POINT ptMinCred  = dlu_to_px(hwnd, 0, 45);    // minimum credits area height
 
         int mX = ptMargin.x;
@@ -875,8 +559,7 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
         int lblW = ptRow.x;
         int btnH = ptBtnH.y;
 
-        // Bottom action buttons Y
-        int btnY = cy - mY - btnH;
+        const int btnY = place_action_row(hwnd, { IDC_ACTION_PLAYLIST, IDC_ACTION_PLAY, IDC_ACTION_LIBRARY, IDC_ACTION_HEART, IDC_ACTION_WEB, IDCANCEL });
 
         // ---- Left Pane (Album Art & Credits) ----
         int leftW = (std::max)(int(ptLeftW.x), int(cx * 32 / 100));
@@ -894,7 +577,7 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
         int artBtnY = mY + artSize + ptGap.y;
         int artBtnW = (std::min)(int(ptBtnArt.x), leftW);
         int artBtnX = mX + (leftW - artBtnW) / 2;
-        HWND hArtBtn = GetDlgItem(hwnd, IDC_ALBUM_INFO_ART_BTN);
+        HWND hArtBtn = GetDlgItem(hwnd, IDC_ACTION_ART);
         if (hArtBtn) MoveWindow(hArtBtn, artBtnX, artBtnY, artBtnW, btnH, TRUE);
 
         // Credits & Performers label & edit
@@ -947,89 +630,78 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
             curY += rowPitch;
         }
 
+        // Tracks: as high as they need. A review below them gets a third of the space or more, unless that leaves too few tracks in view.
+        HWND list = GetDlgItem(hwnd, IDC_ALBUM_INFO_TRACKS);
+        RECT header = {}, row = {};
+        GetWindowRect(ListView_GetHeader(list), &header);
+        ListView_GetItemRect(list, 0, &row, LVIR_BOUNDS);
+        // Three lines: the border above and below, and the one foobar2000 draws under the headings
+        const int needed = (header.bottom - header.top) + (row.bottom - row.top) * ListView_GetItemCount(list) + 3 * GetSystemMetrics(SM_CYBORDER);
+        const int space = btnY - ptGap.y - curY, review = ptGap.y + lblH + ptGap.y / 2 + ptMinDesc.y;
+        const bool has_review = !jstr(state->reply, "description").empty();
+        const int most = !has_review ? space : (std::min)(space * 2 / 3, space - review);
+        const int listH = (std::max)({ 0, (std::min)((int)dlu_to_px(hwnd, 0, 45).y, space), (std::min)(needed, most) });
+        MoveWindow(list, rightX, curY, rightW, listH, TRUE);
+        const auto widths = fit_columns({ 8, 42, 32, 14 }, rightW - GetSystemMetrics(SM_CXVSCROLL) - 4);
+        for (int i = 0; i < (int)widths.size(); ++i) ListView_SetColumnWidth(list, i, widths[i]);
+        curY += listH + ptGap.y;
+
         // Description / Review label & text
-        curY += (ptGap.y / 2);
         HWND hDescLbl = GetDlgItem(hwnd, IDC_ALBUM_INFO_LBL_DESC);
         if (hDescLbl) MoveWindow(hDescLbl, rightX, curY, rightW, lblH, TRUE);
 
         int descY = curY + lblH + (ptGap.y / 2);
-        int descH = (btnY - ptGap.y) - descY;
-        if (descH < int(ptMinDesc.y)) descH = int(ptMinDesc.y);
+        int descH = (std::max)(0, int(btnY - ptGap.y - descY));
+        ShowWindow(hDescLbl, has_review && descH > 0 ? SW_SHOWNA : SW_HIDE);
 
         HWND hDesc = GetDlgItem(hwnd, IDC_ALBUM_INFO_DESC);
         if (hDesc) MoveWindow(hDesc, rightX, descY, rightW, descH, TRUE);
 
-#if ENABLE_HTML_DESCRIPTION
-        if (state && state->hHtmlHost) {
+        if (state->hHtmlHost) {
             MoveWindow(state->hHtmlHost, rightX, descY, rightW, descH, TRUE);
         }
-#endif
 
-        // Bottom action buttons
-        HWND hBtnPlay = GetDlgItem(hwnd, IDC_ALBUM_INFO_PLAYLIST_BTN);
-        if (hBtnPlay) MoveWindow(hBtnPlay, mX, btnY, ptBtnPlay.x, btnH, TRUE);
-
-        HWND hBtnWeb = GetDlgItem(hwnd, IDC_ALBUM_INFO_WEB_BTN);
-        if (hBtnWeb) MoveWindow(hBtnWeb, mX + ptBtnPlay.x + ptGap.x, btnY, ptBtnWeb.x, btnH, TRUE);
-
-        HWND hBtnClose = GetDlgItem(hwnd, IDCANCEL);
-        if (hBtnClose) MoveWindow(hBtnClose, cx - mX - ptBtnClose.x, btnY, ptBtnClose.x, btnH, TRUE);
-
-        InvalidateRect(hwnd, NULL, TRUE);
+        // Invalidating only this window would leave the headings inside the track list blank.
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         return 0;
     }
 
     case WM_COMMAND: {
         int ctrl = LOWORD(wParam);
 
+        HWND list = GetDlgItem(hwnd, IDC_ALBUM_INFO_TRACKS);
+        if (ctrl == IDOK && state && GetFocus() == list) return on_action_button(hwnd, IDC_ACTION_PLAY, selected_row(list, state->tracks));
         if (ctrl == IDCANCEL || ctrl == IDOK) {
             EndDialog(hwnd, 0);
             return TRUE;
         }
 
-        if (ctrl == IDC_ALBUM_INFO_ART_BTN && state && state->details && !state->details->cover_url.empty()) {
-            show_album_art_window(hwnd, state->details->title, state->details->cover_url);
-            return TRUE;
-        }
-
-        if (ctrl == IDC_ALBUM_INFO_WEB_BTN && state && state->details && !state->details->url.empty()) {
-            ShellExecuteW(hwnd, L"open", to_wide(state->details->url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return TRUE;
-        }
-
-        if (ctrl == IDC_ALBUM_INFO_PLAYLIST_BTN && state && state->details) {
-            std::string album_id = state->details->id;
-            HWND hwnd_copy = hwnd;
-            EnableWindow(GetDlgItem(hwnd, IDC_ALBUM_INFO_PLAYLIST_BTN), FALSE);
-            std::thread([album_id, hwnd_copy]() {
-                try {
-                    abort_callback_impl abort_cb;
-                    auto tracks = g_qobuz_api.get_album_tracks(album_id.c_str(), abort_cb);
-                    fb2k::inMainThread([tracks]() {
-                        add_tracks_to_playlist(tracks, false);
-                    });
-                } catch (...) {}
-                if (IsWindow(hwnd_copy)) {
-                    EnableWindow(GetDlgItem(hwnd_copy, IDC_ALBUM_INFO_PLAYLIST_BTN), TRUE);
-                }
-            }).detach();
-            return TRUE;
-        }
+        if (state && on_action_button(hwnd, ctrl, state->item)) return TRUE;
         break;
+    }
+
+    case WM_CONTEXTMENU: {
+        HWND list = GetDlgItem(hwnd, IDC_ALBUM_INFO_TRACKS);
+        if ((HWND)wParam != list) break;
+        if (const auto track = selected_row(list, state->tracks)) show_action_menu(hwnd, *track, menu_position(list, lParam));
+        return TRUE;
+    }
+
+    case WM_NOTIFY: {
+        const auto* sender = reinterpret_cast<const NMHDR*>(lParam);
+        if (sender->idFrom != IDC_ALBUM_INFO_TRACKS || sender->code != NM_DBLCLK) break;
+        if (const auto track = selected_row(sender->hwndFrom, state->tracks)) on_action_button(hwnd, IDC_ACTION_PLAY, track);
+        return TRUE;
     }
 
     case WM_DESTROY: {
         if (state) {
             delete state->art_bmp;
             state->art_bmp = nullptr;
-#if ENABLE_HTML_DESCRIPTION
             if (state->hHtmlHost) {
                 DestroyWindow(state->hHtmlHost);
                 state->hHtmlHost = nullptr;
             }
-#endif
-            delete state;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
         return 0;
     }
@@ -1040,7 +712,9 @@ static INT_PTR CALLBACK AlbumDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
 // ---- Track Details Dialog Proc -------------------------------------------
 
 struct TrackDetailsDlgState {
-    QobuzTrackDetails* details = nullptr;
+    const nlohmann::json& reply;
+    QobuzTrack item = track_from_json(reply);
+    fb2k::CCoreDarkModeHooks dark_mode;
 };
 
 static INT_PTR CALLBACK TrackDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1048,71 +722,64 @@ static INT_PTR CALLBACK TrackDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
 
     switch (msg) {
     case WM_INITDIALOG: {
-        auto* details = reinterpret_cast<QobuzTrackDetails*>(lParam);
-        state = new TrackDetailsDlgState();
-        state->details = details;
+        state = reinterpret_cast<TrackDetailsDlgState*>(lParam);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)state);
-        if (!details) return TRUE;
+        name_action_buttons(hwnd);
+        state->dark_mode.AddDialogWithControls(hwnd);
+        const QobuzTrack& track = state->item;
+        auto show = [hwnd](int control, const std::string& text) { SetDlgItemTextW(hwnd, control, to_wide(text).c_str()); };
 
-        std::string full_title = details->title;
-        if (!details->version.empty()) {
-            full_title += " (" + details->version + ")";
-        }
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_TITLE, to_wide(full_title).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_ARTIST, to_wide(details->performer).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_COMPOSER, to_wide(details->composer).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_WORK, to_wide(details->work).c_str());
-
-        std::string alb_text = details->album_title;
-        if (!details->album_artist.empty() && details->album_artist != details->performer) {
-            alb_text += " (" + details->album_artist + ")";
-        }
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_ALBUM, to_wide(alb_text).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_LABEL, to_wide(details->label).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_GENRE, to_wide(details->genre).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_RELEASE_DATE, to_wide(details->release_date_original).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_UPC, to_wide(details->upc).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_ISRC, to_wide(details->isrc).c_str());
-
-        std::wstring specs = format_quality_str(details->bit_depth, details->sampling_rate);
-        if (details->channels > 0) {
-            specs += (details->channels == 1) ? L" Mono" : (details->channels == 2) ? L" Stereo" : L" Multi-ch";
-        }
-        if (details->hires) specs += L" (Hi-Res)";
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_SPECS, specs.c_str());
+        show(IDC_TRACK_INFO_TITLE, track.title);
+        show(IDC_TRACK_INFO_ARTIST, track.artist);
+        show(IDC_TRACK_INFO_COMPOSER, track.composer);
+        show(IDC_TRACK_INFO_WORK, jstr(state->reply, "work"));
+        show(IDC_TRACK_INFO_ALBUM, track.album_artist.empty() || track.album_artist == track.artist ? track.album : track.album + " (" + track.album_artist + ")");
+        show(IDC_TRACK_INFO_LABEL, track.label);
+        show(IDC_TRACK_INFO_GENRE, track.genre);
+        show(IDC_TRACK_INFO_RELEASE_DATE, track.date);
+        show(IDC_TRACK_INFO_UPC, track.upc);
+        show(IDC_TRACK_INFO_ISRC, track.isrc);
+        show(IDC_TRACK_INFO_COPYRIGHT, track.copyright);
+        show(IDC_TRACK_INFO_PERFORMERS, track.performers);
+        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_SPECS, format_specs(track).c_str());
 
         std::wstring trk_disc;
-        if (details->track_number > 0) {
-            trk_disc += L"Track " + std::to_wstring(details->track_number);
-            if (details->total_tracks > 0) trk_disc += L"/" + std::to_wstring(details->total_tracks);
+        if (track.track_number > 0) {
+            trk_disc += L"Track " + std::to_wstring(track.track_number);
+            if (track.total_tracks > 0) trk_disc += L"/" + std::to_wstring(track.total_tracks);
         }
-        if (details->disc_number > 0) {
+        if (track.disc_number > 0) {
             if (!trk_disc.empty()) trk_disc += L", ";
-            trk_disc += L"Disc " + std::to_wstring(details->disc_number);
-            if (details->total_discs > 1) trk_disc += L"/" + std::to_wstring(details->total_discs);
+            trk_disc += L"Disc " + std::to_wstring(track.disc_number);
+            if (track.total_discs > 1) trk_disc += L"/" + std::to_wstring(track.total_discs);
         }
-        if (details->duration > 0.0) {
+        if (track.duration > 0.0) {
             if (!trk_disc.empty()) trk_disc += L" - ";
-            trk_disc += format_duration(details->duration);
+            trk_disc += format_duration(track.duration);
         }
         SetDlgItemTextW(hwnd, IDC_TRACK_INFO_TRACK_DISC, trk_disc.c_str());
 
-        if (details->has_rg) {
+        if (track.has_rg) {
             wchar_t rg_buf[64];
-            _snwprintf_s(rg_buf, 64, L"%.2f dB (Peak: %.4f)", details->rg_track_gain, details->rg_track_peak);
+            _snwprintf_s(rg_buf, 64, L"%.2f dB (Peak: %.4f)", track.rg_track_gain, track.rg_track_peak);
             SetDlgItemTextW(hwnd, IDC_TRACK_INFO_REPLAYGAIN, rg_buf);
         }
 
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_COPYRIGHT, to_wide(details->copyright).c_str());
-        SetDlgItemTextW(hwnd, IDC_TRACK_INFO_PERFORMERS, to_wide(details->performers).c_str());
-
-        if (details->cover_url.empty()) {
-            EnableWindow(GetDlgItem(hwnd, IDC_TRACK_INFO_ART_BTN), FALSE);
-        }
-        if (details->url.empty()) {
-            EnableWindow(GetDlgItem(hwnd, IDC_TRACK_INFO_WEB_BTN), FALSE);
-        }
+        if (track.cover_url.empty()) EnableWindow(GetDlgItem(hwnd, IDC_ACTION_ART), FALSE);
+        SendMessageW(hwnd, WM_SIZE, 0, 0);
         return TRUE;
+    }
+
+    case WM_SIZE: {
+        const int bottom = place_action_row(hwnd, { IDC_ACTION_PLAYLIST, IDC_ACTION_PLAY, IDC_ACTION_LIBRARY, IDC_ACTION_HEART, IDC_ACTION_ALBUM,
+                                                    IDC_ACTION_ART, IDC_ACTION_WEB, IDCANCEL });
+        const POINT top = dlu_to_px(hwnd, 10, 178), gap = dlu_to_px(hwnd, 0, 4);
+        RECT client;
+        GetClientRect(hwnd, &client);
+        MoveWindow(GetDlgItem(hwnd, IDC_TRACK_INFO_PERFORMERS), top.x, top.y, (std::max)(0, (int)(client.right - 2 * top.x)),
+                   (std::max)(0, (int)(bottom - gap.y - top.y)), TRUE);
+        InvalidateRect(hwnd, nullptr, TRUE);
+        return 0;
     }
 
     case WM_COMMAND: {
@@ -1122,44 +789,552 @@ static INT_PTR CALLBACK TrackDetailsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, 
             return TRUE;
         }
 
-        if (ctrl == IDC_TRACK_INFO_ART_BTN && state && state->details && !state->details->cover_url.empty()) {
-            show_album_art_window(hwnd, state->details->album_title, state->details->cover_url);
-            return TRUE;
-        }
-
-        if (ctrl == IDC_TRACK_INFO_WEB_BTN && state && state->details && !state->details->url.empty()) {
-            ShellExecuteW(hwnd, L"open", to_wide(state->details->url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return TRUE;
-        }
-
-        if (ctrl == IDC_TRACK_INFO_PLAYLIST_BTN && state && state->details) {
-            std::string tid = state->details->id;
-            HWND hwnd_copy = hwnd;
-            EnableWindow(GetDlgItem(hwnd, IDC_TRACK_INFO_PLAYLIST_BTN), FALSE);
-            std::thread([tid, hwnd_copy]() {
-                try {
-                    abort_callback_impl abort_cb;
-                    QobuzTrack tr = g_qobuz_api.get_track_info(tid.c_str(), abort_cb);
-                    std::vector<QobuzTrack> single = { tr };
-                    fb2k::inMainThread([single]() {
-                        add_tracks_to_playlist(single, false);
-                    });
-                } catch (...) {}
-                if (IsWindow(hwnd_copy)) {
-                    EnableWindow(GetDlgItem(hwnd_copy, IDC_TRACK_INFO_PLAYLIST_BTN), TRUE);
-                }
-            }).detach();
-            return TRUE;
-        }
+        if (state && on_action_button(hwnd, ctrl, state->item)) return TRUE;
         break;
-    }
-
-    case WM_DESTROY: {
-        delete state;
-        return 0;
     }
     }
     return FALSE;
+}
+
+void show_album_window(HWND parent, const nlohmann::json& album) {
+    AlbumDetailsDlgState state{ album };
+    run_dialog(IDD_QOBUZ_ALBUM_INFO, parent, AlbumDetailsDlgProc, &state);
+}
+
+void show_track_window(HWND parent, const nlohmann::json& track) {
+    TrackDetailsDlgState state{ track };
+    run_dialog(IDD_QOBUZ_TRACK_INFO, parent, TrackDetailsDlgProc, &state);
+}
+
+// ---- Search dialog -------------------------------------------------------
+
+#define WM_COLUMN_MENU     (WM_APP + 8)
+
+static HWND g_popup = nullptr;
+
+// Remembered between sessions. A column mask of -1 means the default columns.
+static cfg_int  cfg_track_columns({ 0x2c5e8f13, 0x7a46, 0x4d0b, { 0x91, 0x3e, 0x58, 0xc4, 0x0f, 0xa2, 0x6d, 0x71 } }, -1);
+static cfg_int  cfg_album_columns({ 0xe07b41d6, 0x15f9, 0x4c83, { 0xa8, 0x62, 0x3b, 0x9d, 0x74, 0x1e, 0xc5, 0x0a } }, -1);
+static cfg_bool cfg_filters_open({ 0x94d3a62f, 0xb80e, 0x4517, { 0x8c, 0xf1, 0x26, 0x7a, 0xe9, 0x53, 0x0b, 0xd8 } }, false);
+
+struct Column {
+    const wchar_t* name;
+    int  chars;
+    bool on_by_default;
+    std::wstring (*text)(const QobuzTrack&);
+    int (*compare)(const QobuzTrack&, const QobuzTrack&);
+};
+
+// Albums and tracks each have their columns, their filter and their results, so opening an album's tracks loses nothing of the albums.
+struct ResultView {
+    const char* type;  // as Qobuz calls it, and the user
+    const std::vector<Column>& columns;
+    cfg_int& saved_columns;
+    ResultFilter filter = {};
+    SearchResults results = {};
+    std::vector<QobuzTrack> rows = {};  // the results the filter keeps, in the order shown
+};
+
+// The list font of the running interface, and what the view measures with it.
+class ViewFont {
+public:
+    void load(HWND wnd) {
+        m_font = ui_config_manager::get()->query_font(ui_font_lists);
+
+        HDC dc = GetDC(wnd);
+        HGDIOBJ previous = SelectObject(dc, m_font);
+        TEXTMETRICW metrics = {};
+        GetTextMetricsW(dc, &metrics);
+        m_line = metrics.tmHeight;
+        m_dpi = GetDeviceCaps(dc, LOGPIXELSY);
+        SelectObject(dc, previous);
+        ReleaseDC(wnd, dc);
+    }
+
+    HFONT handle() const { return m_font; }
+    int  scaled(int pixels) const { return MulDiv(pixels, m_dpi, 96); }
+    int  field_height() const { return m_line + scaled(8); }
+    int  text_width(const std::wstring& text) const {
+        HDC dc = GetDC(nullptr);
+        HGDIOBJ previous = SelectObject(dc, m_font);
+        SIZE size = {};
+        GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &size);
+        SelectObject(dc, previous);
+        ReleaseDC(nullptr, dc);
+        return size.cx;
+    }
+
+private:
+    HFONT m_font = nullptr;
+    int   m_dpi = 96, m_line = 16;
+};
+
+struct DialogData : ui_config_callback_impl {
+    explicit DialogData(HWND wnd);
+    void ui_fonts_changed() override;
+
+    HWND window;
+    fb2k::CCoreDarkModeHooks dark_mode;
+
+    bool is_panel = false;
+    std::function<bool()> editing_layout = [] { return false; };
+    ViewFont font;
+    // The search or album load in progress, if any. Once aborted, whatever it still brings is ignored.
+    std::shared_ptr<abort_callback_impl> ticket;
+    bool filters_open = cfg_filters_open.get();
+
+    ResultView tracks, albums;
+    ResultView* view = &albums;  // the one shown
+
+    int sort_column = -1;  // index into the view's columns
+    bool sort_ascending = true;
+
+    std::vector<int> shown_columns;
+    int columns_width = 0;  // total at which every column is comfortably readable
+};
+
+static constexpr UINT_PTR FILTER_TIMER = 1;
+static constexpr UINT     FILTER_DELAY_MS = 200;  // redrawing thousands of rows per keystroke would make typing lag
+
+static void cancel_search(DialogData* dd) {
+    if (dd->ticket) dd->ticket->abort();
+    dd->ticket.reset();
+}
+
+static void update_header_sort_icon(HWND lv, int sort_col, bool ascending) {
+    HWND header = ListView_GetHeader(lv);
+    if (!header) return;
+
+    int count = Header_GetItemCount(header);
+    for (int i = 0; i < count; ++i) {
+        HDITEMW hdi = {};
+        hdi.mask = HDI_FORMAT;
+        Header_GetItem(header, i, &hdi);
+
+        hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == sort_col) hdi.fmt |= ascending ? HDF_SORTUP : HDF_SORTDOWN;
+        Header_SetItem(header, i, &hdi);
+    }
+}
+
+static std::wstring get_wide_text(HWND wnd) {
+    std::wstring text(GetWindowTextLengthW(wnd) + 1, L'\0');
+    text.resize(GetWindowTextW(wnd, text.data(), (int)text.size()));
+    return text;
+}
+
+static int compare_text(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()); }
+
+template <class T>
+static int compare_number(T a, T b) { return a < b ? -1 : a > b ? 1 : 0; }
+
+static std::wstring positive(int n) { return n > 0 ? std::to_wstring(n) : L""; }
+
+template <std::string QobuzTrack::*Field>
+static constexpr Column text_column(const wchar_t* name, int chars, bool on) {
+    return { name, chars, on, [](const QobuzTrack& i) { return to_wide(i.*Field); },
+             [](const QobuzTrack& a, const QobuzTrack& b) { return compare_text(a.*Field, b.*Field); } };
+}
+
+template <int QobuzTrack::*Field>
+static constexpr Column number_column(const wchar_t* name, int chars, bool on) {
+    return { name, chars, on, [](const QobuzTrack& i) { return positive(i.*Field); },
+             [](const QobuzTrack& a, const QobuzTrack& b) { return compare_number(a.*Field, b.*Field); } };
+}
+
+static constexpr Column duration_column(bool on) {
+    return { L"Duration", 8, on, [](const QobuzTrack& i) { return format_duration(i.duration); },
+             [](const QobuzTrack& a, const QobuzTrack& b) { return compare_number(a.duration, b.duration); } };
+}
+
+static constexpr Column hires_column = {
+    L"Hi-Res", 6, true, [](const QobuzTrack& i) { return std::wstring(is_hires(i) ? L"Hi-Res" : L""); },
+    [](const QobuzTrack& a, const QobuzTrack& b) { return compare_number((int)is_hires(a), (int)is_hires(b)); } };
+
+static constexpr Column quality_column = {
+    L"Quality", 12, true, [](const QobuzTrack& i) { return format_quality_str(i.bit_depth, i.sampling_rate); },
+    [](const QobuzTrack& a, const QobuzTrack& b) {
+        const int depth = compare_number(a.bit_depth, b.bit_depth);
+        return depth ? depth : compare_number(a.sampling_rate, b.sampling_rate);
+    } };
+
+static constexpr Column year_column = {
+    L"Year", 5, true, [](const QobuzTrack& i) { return positive(year_of(i)); },
+    [](const QobuzTrack& a, const QobuzTrack& b) { return compare_number(year_of(a), year_of(b)); } };
+
+// The saved masks store positions in these tables, so new columns go at the end.
+static const std::vector<Column> track_columns = {
+    text_column<&QobuzTrack::title>(L"Title", 30, true),
+    text_column<&QobuzTrack::artist>(L"Artist", 20, true),
+    text_column<&QobuzTrack::album>(L"Album", 20, true),
+    duration_column(true),
+    hires_column,
+    quality_column,
+    text_column<&QobuzTrack::date>(L"Date", 10, true),
+    text_column<&QobuzTrack::genre>(L"Genre", 14, false),
+    text_column<&QobuzTrack::label>(L"Label", 18, false),
+    text_column<&QobuzTrack::composer>(L"Composer", 18, false),
+    number_column<&QobuzTrack::track_number>(L"Track #", 7, false),
+    number_column<&QobuzTrack::disc_number>(L"Disc #", 6, false),
+    text_column<&QobuzTrack::isrc>(L"ISRC", 14, false),
+};
+
+static const std::vector<Column> album_columns = {
+    text_column<&QobuzTrack::album>(L"Title", 30, true),
+    text_column<&QobuzTrack::artist>(L"Artist", 20, true),
+    number_column<&QobuzTrack::total_tracks>(L"Tracks", 6, true),
+    year_column,
+    hires_column,
+    quality_column,
+    text_column<&QobuzTrack::genre>(L"Genre", 14, false),
+    text_column<&QobuzTrack::label>(L"Label", 18, false),
+    text_column<&QobuzTrack::date>(L"Release date", 11, false),
+    duration_column(false),
+    text_column<&QobuzTrack::upc>(L"UPC", 14, false),
+};
+
+DialogData::DialogData(HWND wnd) : window(wnd), tracks{ "tracks", track_columns, cfg_track_columns }, albums{ "albums", album_columns, cfg_album_columns } {}
+
+static void fit_list_columns(HWND hwnd, const DialogData* dd) {
+    HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
+    RECT rc;
+    GetWindowRect(lv, &rc);
+    // Always leave room for the scroll bar, so its arrival does not push the last column out of view.
+    const int available = rc.right - rc.left - GetSystemMetrics(SM_CXVSCROLL) - 4;
+    // In a narrow panel, scroll sideways instead of squashing the columns until nothing is readable.
+    const int total = (std::max)(available, dd->columns_width * 3 / 5);
+    std::vector<int> widths(Header_GetItemCount(ListView_GetHeader(lv)));
+    for (size_t i = 0; i < widths.size(); ++i) widths[i] = ListView_GetColumnWidth(lv, (int)i);
+    widths = fit_columns(widths, total);
+    for (size_t i = 0; i < widths.size(); ++i) ListView_SetColumnWidth(lv, (int)i, widths[i]);
+}
+
+static void setup_columns(HWND hwnd, DialogData* dd) {
+    HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
+    ListView_DeleteAllItems(lv);
+    while (ListView_DeleteColumn(lv, 0)) {}
+    dd->shown_columns.clear();
+    dd->columns_width = 0;
+    const auto& columns = dd->view->columns;
+    const int mask = (int)dd->view->saved_columns.get();
+    for (int i = 0; i < (int)columns.size(); ++i) {
+        if (mask == -1 ? !columns[i].on_by_default : !(mask & (1 << i))) continue;
+        LVCOLUMNW col = {};
+        col.mask    = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        col.fmt     = LVCFMT_LEFT;
+        col.cx      = dd->font.text_width(std::wstring(columns[i].chars, L'0')) + dd->font.scaled(16);
+        col.pszText = (LPWSTR)columns[i].name;
+        ListView_InsertColumn(lv, (int)dd->shown_columns.size(), &col);
+        dd->shown_columns.push_back(i);
+        dd->columns_width += col.cx;
+    }
+    fit_list_columns(hwnd, dd);
+}
+
+static std::string get_text(HWND hwnd, int ctrl) {
+    return pfc::stringcvt::string_utf8_from_wide(get_wide_text(GetDlgItem(hwnd, ctrl)).c_str()).get_ptr();
+}
+
+static SearchTerms read_terms(HWND hwnd) {
+    return { get_text(hwnd, IDC_SEARCH_EDIT), get_text(hwnd, IDC_SEARCH_ARTIST),
+             get_text(hwnd, IDC_SEARCH_TITLE), get_text(hwnd, IDC_SEARCH_LABEL) };
+}
+
+static ResultFilter read_filter(HWND hwnd) {
+    ResultFilter f;
+    f.text      = get_text(hwnd, IDC_FILTER_TEXT);
+    f.genre     = get_text(hwnd, IDC_FILTER_GENRE);
+    f.label     = get_text(hwnd, IDC_FILTER_LABEL);
+    f.year_from = (int)GetDlgItemInt(hwnd, IDC_FILTER_YEAR_FROM, nullptr, FALSE);
+    f.year_to   = (int)GetDlgItemInt(hwnd, IDC_FILTER_YEAR_TO, nullptr, FALSE);
+    f.quality   = (QualityFilter)(std::max)(0, (int)SendDlgItemMessageW(hwnd, IDC_FILTER_QUALITY, CB_GETCURSEL, 0, 0));
+    return f;
+}
+
+static void fill_choices(HWND hwnd, int ctrl, const std::vector<QobuzTrack>& items, std::string QobuzTrack::*field, const std::string& chosen) {
+    std::set<std::string> values;
+    for (const auto& item : items)
+        if (!(item.*field).empty()) values.insert(item.*field);
+    SendDlgItemMessageW(hwnd, ctrl, CB_RESETCONTENT, 0, 0);
+    for (const auto& value : values)
+        SendDlgItemMessageW(hwnd, ctrl, CB_ADDSTRING, 0, (LPARAM)to_wide(value).c_str());
+    // Refilling a combo box clears its text.
+    SetDlgItemTextW(hwnd, ctrl, to_wide(chosen).c_str());
+}
+
+// Offers the genres and labels found in the results.
+static void show_choices(HWND hwnd, DialogData* dd) {
+    const ResultView& view = *dd->view;
+    fill_choices(hwnd, IDC_FILTER_GENRE, view.results.items, &QobuzTrack::genre, view.filter.genre);
+    fill_choices(hwnd, IDC_FILTER_LABEL, view.results.items, &QobuzTrack::label, view.filter.label);
+}
+
+// Puts the filter of the view into the controls.
+static void show_filter(HWND hwnd, DialogData* dd) {
+    show_choices(hwnd, dd);
+    const ResultFilter f = dd->view->filter;
+    auto set_year = [&](int ctrl, int year) {
+        SetDlgItemTextW(hwnd, ctrl, year > 0 ? std::to_wstring(year).c_str() : L"");
+    };
+    SetDlgItemTextW(hwnd, IDC_FILTER_TEXT, to_wide(f.text).c_str());
+    set_year(IDC_FILTER_YEAR_FROM, f.year_from);
+    set_year(IDC_FILTER_YEAR_TO, f.year_to);
+    SendDlgItemMessageW(hwnd, IDC_FILTER_QUALITY, CB_SETCURSEL, (WPARAM)f.quality, 0);
+    // Setting the text above counts as a change, but the caller already refreshes the list.
+    KillTimer(hwnd, FILTER_TIMER);
+}
+
+static void show_result_count(HWND hwnd, const DialogData* dd) {
+    if (dd->ticket) return;  // the status still says what is being loaded
+    const SearchResults& results = dd->view->results;
+    std::string status = "Showing " + std::to_string(dd->view->rows.size()) + " of " + std::to_string(results.items.size()) + " " + dd->view->type + ".";
+    if (results.total > results.fetched)
+        status += " Raise the limit in Preferences to load all " + std::to_string(results.total) + ".";
+    else if (results.total >= max_search_results)
+        status += " Qobuz stops at " + std::to_string(max_search_results) + " - search for something narrower.";
+    uSetDlgItemText(hwnd, IDC_STATUS_TEXT, status.c_str());
+}
+
+static void show_toggle_text(HWND hwnd, DialogData* dd) {
+    std::wstring text = dd->filters_open ? L"\u25B2 Narrow results" : L"\u25BC Narrow results";
+    if (dd->view->filter != ResultFilter{}) text += L" (on)";
+    SetDlgItemTextW(hwnd, IDC_FILTER_TOGGLE, text.c_str());
+}
+
+static void apply_filter_and_refresh(HWND hwnd, DialogData* dd) {
+    const auto& columns = dd->view->columns;
+    auto& rows = dd->view->rows;
+    rows = filter_results(dd->view->results.items, dd->view->filter);
+    if (dd->sort_column >= 0) {
+        const auto compare = columns[dd->sort_column].compare;
+        const bool ascending = dd->sort_ascending;
+        std::stable_sort(rows.begin(), rows.end(), [&](const QobuzTrack& a, const QobuzTrack& b) {
+            return ascending ? compare(a, b) < 0 : compare(a, b) > 0;
+        });
+    }
+
+    HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
+    SetWindowRedraw(lv, FALSE);
+    ListView_DeleteAllItems(lv);
+    for (int row = 0; row < (int)rows.size(); ++row)
+        for (int col = 0; col < (int)dd->shown_columns.size(); ++col)
+            set_lv_item_text(lv, row, col, columns[dd->shown_columns[col]].text(rows[row]));
+    SetWindowRedraw(lv, TRUE);
+    InvalidateRect(lv, nullptr, TRUE);
+
+    const auto shown = std::find(dd->shown_columns.begin(), dd->shown_columns.end(), dd->sort_column);
+    update_header_sort_icon(lv, shown == dd->shown_columns.end() ? -1 : (int)(shown - dd->shown_columns.begin()),
+                            dd->sort_ascending);
+    show_result_count(hwnd, dd);
+    show_toggle_text(hwnd, dd);
+}
+
+// Loads results for a view on a worker thread and shows them, unless something else was started or the window closed meanwhile.
+static void start_loading(HWND hwnd, DialogData* dd, ResultView& view, const wchar_t* busy, std::function<SearchResults(abort_callback&)> load) {
+    cancel_search(dd);
+    auto ticket = std::make_shared<abort_callback_impl>();
+    dd->ticket = ticket;
+    SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, busy);
+    std::thread([=, &view] {
+        auto results = std::make_shared<SearchResults>();
+        std::string problem;
+        try {
+            *results = load(*ticket);
+        } catch (std::exception const& e) {
+            problem = e.what();
+        }
+        if (ticket->is_aborting()) return;
+        fb2k::inMainThread([=, &view] {
+            if (ticket->is_aborting()) return;  // also true once `dd` is gone
+            dd->ticket.reset();
+            if (!problem.empty()) {
+                uSetDlgItemText(hwnd, IDC_STATUS_TEXT, problem.c_str());
+                return;
+            }
+            view.results = std::move(*results);
+            dd->view->filter = read_filter(hwnd);
+            show_choices(hwnd, dd);
+            apply_filter_and_refresh(hwnd, dd);
+        });
+    }).detach();
+}
+
+// Controls that stay together when a row wraps.
+struct FieldPart {
+    int id, width, stretch;
+};
+using Field = std::vector<FieldPart>;
+
+static int field_width(const Field& field, int gap) {
+    int width = gap * ((int)field.size() - 1);
+    for (const auto& part : field) width += part.width;
+    return width;
+}
+
+static bool is_combo(int id) { return id == IDC_FILTER_GENRE || id == IDC_FILTER_LABEL || id == IDC_FILTER_QUALITY; }
+
+// Places fields in the given area, wrapping as needed, and returns the height they took.
+static int place_fields(HWND hwnd, const ViewFont& font, const std::vector<Field>& fields, int left, int top, int width) {
+    const int gap = font.scaled(12), inner = font.scaled(5), row_gap = font.scaled(6), height = font.field_height();
+    std::vector<FlowItem> items;
+    for (const auto& field : fields) {
+        int stretch = 0;
+        for (const auto& part : field) stretch += part.stretch;
+        items.push_back({ field_width(field, inner), stretch });
+    }
+    const auto cells = flow(items, width, gap);
+    for (size_t i = 0; i < fields.size(); ++i) {
+        std::vector<FlowItem> parts;
+        for (const auto& part : fields[i]) parts.push_back({ part.width, part.stretch });
+        // Shrink the last part when even a row of its own is too narrow.
+        const int excess = items[i].width - cells[i].width;
+        if (excess > 0) parts.back().width = (std::max)(font.scaled(20), parts.back().width - excess);
+        const auto placed = flow(parts, (std::max)(cells[i].width, 1), inner);
+        for (size_t p = 0; p < parts.size(); ++p) {
+            const int id = fields[i][p].id;
+            const int x = left + cells[i].x + placed[p].x, y = top + cells[i].row * (height + row_gap);
+            HWND control = GetDlgItem(hwnd, id);
+            // A combo box's height covers its open list.
+            SetWindowPos(control, nullptr, x, y, placed[p].width, is_combo(id) ? height + font.scaled(260) : height,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    return cells.empty() ? 0 : (cells.back().row + 1) * (height + row_gap) - row_gap;
+}
+
+// Lays the whole view out for the current size.
+static void layout_view(HWND hwnd, DialogData* dd) {
+    const ViewFont& font = dd->font;
+    RECT client;
+    GetClientRect(hwnd, &client);
+    const int pad = font.scaled(8), height = font.field_height();
+    const int inside = (std::max)(1, (int)client.right - 4 * pad), outside = (std::max)(1, (int)client.right - 2 * pad);
+    auto label = [&](int id) { return FieldPart{ id, font.text_width(get_wide_text(GetDlgItem(hwnd, id))) + 1, 0 }; };
+    auto button = [&](int id) {
+        return FieldPart{ id, font.text_width(get_wide_text(GetDlgItem(hwnd, id))) + font.scaled(24), 0 };
+    };
+    auto box = [&](int id, int width, int stretch) { return FieldPart{ id, font.scaled(width), stretch }; };
+
+    int y = pad;
+    auto group = [&](int content_top, const std::vector<Field>& fields) {
+        const int used = place_fields(hwnd, font, fields, 2 * pad, content_top, inside);
+        y = content_top + used + 2 * pad;
+    };
+
+    SetWindowPos(GetDlgItem(hwnd, IDC_SEARCH_HEADING), nullptr, 2 * pad, y + pad / 2, inside, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    group(y + pad / 2 + height, {
+        { label(IDC_SEARCH_LBL_KEYS), box(IDC_SEARCH_EDIT, 180, 3) },
+        { label(IDC_SEARCH_LBL_ARTIST), box(IDC_SEARCH_ARTIST, 110, 1) },
+        { label(IDC_SEARCH_LBL_TITLE), box(IDC_SEARCH_TITLE, 110, 1) },
+        { label(IDC_SEARCH_LBL_LABEL), box(IDC_SEARCH_LABEL, 110, 1) },
+        { button(IDC_TYPE_ALBUMS), button(IDC_TYPE_TRACKS) },
+        { button(IDC_SEARCH_BTN) },
+    });
+
+    // Wide enough for its longest text, so it does not jump about as filters go on and off.
+    const FieldPart toggle = { IDC_FILTER_TOGGLE, font.text_width(L"\u25BC Narrow results (on)") + font.scaled(24), 0 };
+    y += place_fields(hwnd, font, { { toggle }, { box(IDC_STATUS_TEXT, 160, 1) } }, pad, y, outside) + pad;
+
+    for (int id = IDC_FILTER_FIRST; id <= IDC_FILTER_LAST; ++id)
+        if (HWND control = GetDlgItem(hwnd, id)) ShowWindow(control, dd->filters_open ? SW_SHOW : SW_HIDE);
+    if (dd->filters_open)
+        group(y + pad, {
+            { label(IDC_FILTER_LBL_TEXT), box(IDC_FILTER_TEXT, 100, 1) },
+            { label(IDC_FILTER_LBL_GENRE), box(IDC_FILTER_GENRE, 110, 1) },
+            { label(IDC_FILTER_LBL_LABEL), box(IDC_FILTER_LABEL, 110, 1) },
+            { label(IDC_FILTER_LBL_YEAR), box(IDC_FILTER_YEAR_FROM, 46, 0), label(IDC_FILTER_LBL_TO), box(IDC_FILTER_YEAR_TO, 46, 0) },
+            { label(IDC_FILTER_LBL_QUAL), box(IDC_FILTER_QUALITY, 125, 0) },
+            { button(IDC_FILTER_CLEAR) },
+        });
+
+    std::vector<Field> actions = { { button(IDC_ACTION_PLAYLIST) }, { button(IDC_ACTION_PLAY) }, { button(IDC_ACTION_LIBRARY) },
+                                   { button(IDC_ACTION_HEART) }, { button(IDC_ACTION_ALBUM) }, { button(IDC_ACTION_MORE) } };
+    if (!dd->is_panel) actions.push_back({ button(IDC_CLOSE_BTN) });
+    // The first pass only finds the height, so the buttons can then sit on the bottom edge.
+    const int actions_height = place_fields(hwnd, font, actions, pad, 0, outside);
+    const int actions_top = (std::max)(y + pad, (int)client.bottom - pad - actions_height);
+    place_fields(hwnd, font, actions, pad, actions_top, outside);
+    SetWindowPos(GetDlgItem(hwnd, IDC_RESULTS_LIST), nullptr, pad, y, outside, (std::max)(0, actions_top - pad - y),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+
+    fit_list_columns(hwnd, dd);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+static void restyle_view(HWND hwnd, DialogData* dd) {
+    const std::wstring status = get_wide_text(GetDlgItem(hwnd, IDC_STATUS_TEXT));
+    dd->font.load(hwnd);
+    EnumChildWindows(hwnd, [](HWND child, LPARAM font) -> BOOL {
+        SendMessageW(child, WM_SETFONT, (WPARAM)font, FALSE);
+        return TRUE;
+    }, (LPARAM)dd->font.handle());
+    for (int id : { IDC_FILTER_GENRE, IDC_FILTER_LABEL, IDC_FILTER_QUALITY })
+        SendDlgItemMessageW(hwnd, id, CB_SETITEMHEIGHT, (WPARAM)-1, dd->font.field_height() - 6);
+    setup_columns(hwnd, dd);
+    layout_view(hwnd, dd);
+    apply_filter_and_refresh(hwnd, dd);
+    SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, status.c_str());  // the results are still the same
+}
+
+// The old font goes away right after this, so it cannot wait.
+void DialogData::ui_fonts_changed() {
+    if (IsWindow(window)) restyle_view(window, this);
+}
+
+static void show_type(HWND hwnd, const DialogData* dd) {
+    CheckRadioButton(hwnd, IDC_TYPE_TRACKS, IDC_TYPE_ALBUMS, dd->view == &dd->albums ? IDC_TYPE_ALBUMS : IDC_TYPE_TRACKS);
+}
+
+static void switch_to(HWND hwnd, DialogData* dd, ResultView& view) {
+    dd->view = &view;
+    dd->sort_column = -1;
+    dd->sort_ascending = true;
+    show_type(hwnd, dd);
+    show_filter(hwnd, dd);
+    setup_columns(hwnd, dd);
+    apply_filter_and_refresh(hwnd, dd);
+}
+
+static void show_column_menu(HWND hwnd, DialogData* dd) {
+    const auto& columns = dd->view->columns;
+    HMENU menu = CreatePopupMenu();
+    int mask = 0;
+    for (int i : dd->shown_columns) mask |= 1 << i;
+    for (int i = 0; i < (int)columns.size(); ++i) {
+        const bool shown = mask & (1 << i);
+        const bool last_one = shown && dd->shown_columns.size() == 1;
+        AppendMenuW(menu, MF_STRING | (shown ? MF_CHECKED : 0) | (last_one ? MF_GRAYED : 0), i + 1, columns[i].name);
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, columns.size() + 1, L"Reset to default");
+    POINT pt;
+    GetCursorPos(&pt);
+    const int picked = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    if (picked == 0) return;
+    dd->view->saved_columns = picked > (int)columns.size() ? -1 : mask ^ (1 << (picked - 1));
+    setup_columns(hwnd, dd);
+    apply_filter_and_refresh(hwnd, dd);
+}
+
+// The list keeps its header's right-clicks to itself, so catch them on the header.
+static LRESULT CALLBACK HeaderProc(HWND header, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR dialog) {
+    if (msg == WM_RBUTTONDOWN) return 0;
+    if (msg == WM_RBUTTONUP) {
+        PostMessageW((HWND)dialog, WM_COLUMN_MENU, 0, 0);
+        return 0;
+    }
+    return DefSubclassProc(header, msg, wp, lp);
+}
+
+// A window around the panel would otherwise take Enter for its own default button.
+static LRESULT CALLBACK EnterProc(HWND wnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (wp == VK_RETURN) {
+        if (message == WM_GETDLGCODE) return DefSubclassProc(wnd, message, wp, lp) | DLGC_WANTMESSAGE;
+        if (message == WM_KEYDOWN) return SendMessageW(GetParent(wnd), WM_COMMAND, IDOK, 0);
+        if (message == WM_CHAR) return 0;
+    }
+    return DefSubclassProc(wnd, message, wp, lp);
 }
 
 // ---- Dialog Proc ---------------------------------------------------------
@@ -1169,24 +1344,33 @@ static INT_PTR CALLBACK SearchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     switch (msg) {
     case WM_INITDIALOG: {
-        RegisterHtmlHostWindowClass();
-        ensure_gdiplus();
+        name_action_buttons(hwnd);
 
-        dd = new DialogData();
+        dd = new DialogData(hwnd);
+        if (const auto* editing_layout = reinterpret_cast<const std::function<bool()>*>(lParam)) {
+            dd->is_panel = true;
+            dd->editing_layout = *editing_layout;
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)dd);
-        g_search_hwnd = hwnd;
 
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_LISTVIEW_CLASSES };
         InitCommonControlsEx(&icc);
 
-        // Default to Albums mode
-        CheckDlgButton(hwnd, IDC_TYPE_TRACKS, BST_UNCHECKED);
-        CheckDlgButton(hwnd, IDC_TYPE_ALBUMS, BST_CHECKED);
-        CheckDlgButton(hwnd, IDC_CHECK_HIRES, BST_UNCHECKED);
+        // Same order as QualityFilter
+        for (const wchar_t* name : { L"Any", L"CD (16-bit)", L"24-bit", L"24-bit, 96 kHz+", L"24-bit, 192 kHz" })
+            SendDlgItemMessageW(hwnd, IDC_FILTER_QUALITY, CB_ADDSTRING, 0, (LPARAM)name);
+        show_filter(hwnd, dd);
 
+        // This puts foobar2000's own list in place of the one in the dialog, so nothing may be set on the list before it.
+        dd->dark_mode.AddDialogWithControls(hwnd);
         HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-        ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-        setup_album_columns(lv);
+        ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+        SetWindowSubclass(ListView_GetHeader(lv), HeaderProc, 0, (DWORD_PTR)hwnd);
+        if (dd->is_panel) ShowWindow(GetDlgItem(hwnd, IDC_CLOSE_BTN), SW_HIDE);
+        show_type(hwnd, dd);
+        for (int id : { IDC_SEARCH_EDIT, IDC_SEARCH_ARTIST, IDC_SEARCH_TITLE, IDC_SEARCH_LABEL })
+            SetWindowSubclass(GetDlgItem(hwnd, id), EnterProc, 2, 0);
+        restyle_view(hwnd, dd);
 
         // Register with fb2k's modeless dialog manager so keyboard input works
         modeless_dialog_manager::g_add(hwnd);
@@ -1195,300 +1379,150 @@ static INT_PTR CALLBACK SearchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
     case WM_DESTROY:
         modeless_dialog_manager::g_remove(hwnd);
-        g_search_hwnd = nullptr;
-        delete dd;
+        if (dd) cancel_search(dd);
+        if (hwnd == g_popup) g_popup = nullptr;
+        return 0;
+
+    case WM_NCDESTROY:
+        // Not right now, as foobar2000's dark mode is still handling this message.
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        fb2k::inMainThread([dd] { delete dd; });
         return 0;
 
     case WM_CLOSE:
-        g_search_state.cancel = true;
         DestroyWindow(hwnd);
+        return 0;
+
+    case WM_SIZE:
+        if (dd && wParam != SIZE_MINIMIZED) layout_view(hwnd, dd);
+        return 0;
+
+    case WM_GETMINMAXINFO:
+        if (dd && !dd->is_panel) {
+            auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+            info->ptMinTrackSize = { dd->font.scaled(560), dd->font.scaled(420) };
+        }
+        return 0;
+
+    case WM_CONTEXTMENU:
+        if (dd && dd->editing_layout()) return FALSE;
+        if (dd && (HWND)wParam == GetDlgItem(hwnd, IDC_RESULTS_LIST))
+            if (const auto item = selected_row(GetDlgItem(hwnd, IDC_RESULTS_LIST), dd->view->rows)) show_action_menu(hwnd, *item, menu_position((HWND)wParam, lParam));
+        // Otherwise a right-click beside the results opens the menu of whatever is around the panel.
+        return TRUE;
+
+    case WM_COLUMN_MENU:
+        if (dd) show_column_menu(hwnd, dd);
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == FILTER_TIMER && dd) {
+            KillTimer(hwnd, FILTER_TIMER);
+            dd->view->filter = read_filter(hwnd);
+            apply_filter_and_refresh(hwnd, dd);
+        }
         return 0;
 
     case WM_COMMAND: {
         int ctrl = LOWORD(wParam);
+        int notification = HIWORD(wParam);
 
         if (ctrl == IDC_CLOSE_BTN) {
-            g_search_state.cancel = true;
             DestroyWindow(hwnd);
             return TRUE;
         }
 
-        if (ctrl == IDC_CHECK_HIRES) {
+        if (ctrl == IDC_FILTER_TOGGLE) {
             if (dd) {
-                dd->filter_hires = (IsDlgButtonChecked(hwnd, IDC_CHECK_HIRES) == BST_CHECKED);
+                dd->filters_open = !dd->filters_open;
+                cfg_filters_open = dd->filters_open;
+                show_toggle_text(hwnd, dd);
+                layout_view(hwnd, dd);
+            }
+            return TRUE;
+        }
+
+        if (ctrl == IDC_FILTER_CLEAR) {
+            if (dd) {
+                dd->view->filter = {};
+                show_filter(hwnd, dd);
                 apply_filter_and_refresh(hwnd, dd);
             }
             return TRUE;
         }
 
+        if (ctrl >= IDC_FILTER_TEXT && ctrl <= IDC_FILTER_QUALITY) {
+            if (is_combo(ctrl) ? (notification == CBN_EDITCHANGE || notification == CBN_SELCHANGE)
+                         : notification == EN_CHANGE)
+                SetTimer(hwnd, FILTER_TIMER, FILTER_DELAY_MS, nullptr);
+            return TRUE;
+        }
+
         if (ctrl == IDC_TYPE_TRACKS || ctrl == IDC_TYPE_ALBUMS) {
-            SearchMode newMode = (ctrl == IDC_TYPE_TRACKS) ? MODE_TRACKS : MODE_ALBUMS;
-            if (dd && newMode != dd->mode) {
-                dd->mode = newMode;
-                dd->sort_column = -1;
-                dd->sort_ascending = true;
-                HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-                if (dd->mode == MODE_TRACKS) {
-                    setup_track_columns(lv);
-                    sort_and_refresh_tracks(hwnd, dd);
-                } else {
-                    setup_album_columns(lv);
-                    sort_and_refresh_albums(hwnd, dd);
-                }
-            }
-            return TRUE;
-        }
-
-        if (ctrl == IDC_SEARCH_BTN || ctrl == IDOK ||
-            (ctrl == IDC_SEARCH_EDIT && HIWORD(wParam) == EN_CHANGE)) {
-
-            if (ctrl == IDC_SEARCH_BTN || ctrl == IDOK) {
-                // Kick off a background search
-                g_search_state.cancel = true;  // cancel any previous search
-                g_search_state.cancel = false; // reset for new one
-
-                if (dd) {
-                    dd->sort_column = -1;
-                    dd->sort_ascending = true;
-                }
-
-                wchar_t wbuf[512] = {};
-                GetDlgItemTextW(hwnd, IDC_SEARCH_EDIT, wbuf, 511);
-                char query[512] = {};
-                WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, query, 511, nullptr, nullptr);
-                if (!query[0]) return TRUE;
-
-                bool do_albums = (dd && dd->mode == MODE_ALBUMS);
-
-                std::string q(query);
-                HWND hwnd_copy = hwnd;
-                SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Searching...");
-
-                std::thread([q, do_albums, hwnd_copy]() {
-                    try {
-                        abort_callback_impl abort_cb;
-                        // Poll the cancel flag roughly every 100ms isn't trivial with
-                        // abort_callback_event here; just proceed and let it finish.
-
-                        if (do_albums) {
-                            auto results = g_qobuz_api.search_albums(q.c_str(), 1024, abort_cb);
-                            auto* heap = new std::vector<QobuzAlbum>(std::move(results));
-                            PostMessageW(hwnd_copy, WM_SEARCH_ALBUMS, 0, (LPARAM)heap);
-                        } else {
-                            auto results = g_qobuz_api.search_tracks(q.c_str(), 1024, abort_cb);
-                            auto* heap = new std::vector<QobuzTrack>(std::move(results));
-                            PostMessageW(hwnd_copy, WM_SEARCH_RESULTS, 0, (LPARAM)heap);
-                        }
-                    } catch (std::exception const& e) {
-                        auto* msg = new std::string(e.what());
-                        PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                    }
-                }).detach();
-            }
-            return TRUE;
-        }
-
-        if (ctrl == IDC_ADD_PLAYLIST || ctrl == IDC_PLAY_NOW) {
             if (!dd) return TRUE;
-            HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-            int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
-            if (sel < 0) return TRUE;
-
-            bool play = (ctrl == IDC_PLAY_NOW);
-
-            if (dd->mode == MODE_TRACKS && (size_t)sel < dd->track_results.size()) {
-                std::vector<QobuzTrack> single = { dd->track_results[(size_t)sel] };
-                fb2k::inMainThread([single, play]() {
-                    add_tracks_to_playlist(single, play);
-                });
-            } else if (dd->mode == MODE_ALBUMS && (size_t)sel < dd->album_results.size()) {
-                // Load album tracks in background then add
-                std::string album_id = dd->album_results[(size_t)sel].id;
-                HWND hwnd_copy = hwnd;
-                SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Loading album...");
-                std::thread([album_id, play, hwnd_copy]() {
-                    try {
-                        abort_callback_impl abort_cb;
-                        auto tracks = g_qobuz_api.get_album_tracks(album_id.c_str(), abort_cb);
-                        auto* heap = new std::vector<QobuzTrack>(std::move(tracks));
-                        // Encode play flag in wParam
-                        PostMessageW(hwnd_copy, WM_SEARCH_RESULTS + 0x10, play ? 1 : 0, (LPARAM)heap);
-                    } catch (std::exception const& e) {
-                        auto* msg = new std::string(e.what());
-                        PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                    }
-                }).detach();
+            ResultView& view = ctrl == IDC_TYPE_TRACKS ? dd->tracks : dd->albums;
+            if (&view != dd->view) {
+                dd->view->filter = read_filter(hwnd);
+                switch_to(hwnd, dd, view);
             }
             return TRUE;
         }
 
-        if (ctrl == IDC_ALBUM_INFO) {
+        if (ctrl == IDC_SEARCH_BTN || ctrl == IDOK) {
             if (!dd) return TRUE;
-            HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-            int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
-            if (sel < 0) return TRUE;
+            // Enter in the narrowing panel must not start a new search.
+            HWND focus = GetFocus();
+            if (ctrl == IDOK && (IsChild(GetDlgItem(hwnd, IDC_FILTER_GENRE), focus) || IsChild(GetDlgItem(hwnd, IDC_FILTER_LABEL), focus) ||
+                                 (GetDlgCtrlID(focus) >= IDC_FILTER_FIRST && GetDlgCtrlID(focus) <= IDC_FILTER_LAST)))
+                return TRUE;
+            const SearchTerms terms = read_terms(hwnd);
+            const std::string query = search_query(terms);
+            if (query.empty()) return TRUE;
 
-            std::string album_id;
-            if (dd->mode == MODE_ALBUMS && (size_t)sel < dd->album_results.size()) {
-                album_id = dd->album_results[(size_t)sel].id;
-            } else if (dd->mode == MODE_TRACKS && (size_t)sel < dd->track_results.size()) {
-                album_id = dd->track_results[(size_t)sel].album_id;
-            }
-
-            if (album_id.empty()) return TRUE;
-
-            HWND hwnd_copy = hwnd;
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Loading album properties...");
-            std::thread([album_id, hwnd_copy]() {
-                try {
-                    abort_callback_impl abort_cb;
-                    auto details = g_qobuz_api.get_album_details(album_id.c_str(), abort_cb);
-                    auto* heap = new QobuzAlbumDetails(std::move(details));
-                    PostMessageW(hwnd_copy, WM_ALBUM_DETAILS, 0, (LPARAM)heap);
-                } catch (std::exception const& e) {
-                    auto* msg = new std::string(e.what());
-                    PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                }
-            }).detach();
+            dd->sort_column = -1;
+            dd->sort_ascending = true;
+            start_loading(hwnd, dd, *dd->view, L"Searching...", [query, terms, type = dd->view->type, limit = (int)cfg_search_limit().get()](abort_callback& abort) {
+                SearchResults results = g_qobuz_api.search(type, query, limit, abort);
+                results.items = matching_results(std::move(results.items), terms);
+                return results;
+            });
             return TRUE;
         }
 
-        if (ctrl == IDC_TRACK_INFO) {
-            if (!dd) return TRUE;
-            HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-            int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
-            if (sel < 0) return TRUE;
-
-            std::string track_id;
-            if (dd->mode == MODE_TRACKS && (size_t)sel < dd->track_results.size()) {
-                track_id = dd->track_results[(size_t)sel].id;
-            }
-
-            if (track_id.empty()) return TRUE;
-
-            HWND hwnd_copy = hwnd;
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Loading track properties...");
-            std::thread([track_id, hwnd_copy]() {
-                try {
-                    abort_callback_impl abort_cb;
-                    auto details = g_qobuz_api.get_track_details(track_id.c_str(), abort_cb);
-                    auto* heap = new QobuzTrackDetails(std::move(details));
-                    PostMessageW(hwnd_copy, WM_TRACK_DETAILS, 0, (LPARAM)heap);
-                } catch (std::exception const& e) {
-                    auto* msg = new std::string(e.what());
-                    PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                }
-            }).detach();
-            return TRUE;
-        }
-
-        if (ctrl == IDC_SHOW_ART) {
-            if (!dd) return TRUE;
-            HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-            int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
-            if (sel < 0) return TRUE;
-
-            std::string album_id;
-            std::string fallback_title;
-            if (dd->mode == MODE_ALBUMS && (size_t)sel < dd->album_results.size()) {
-                album_id = dd->album_results[(size_t)sel].id;
-                fallback_title = dd->album_results[(size_t)sel].title;
-            } else if (dd->mode == MODE_TRACKS && (size_t)sel < dd->track_results.size()) {
-                album_id = dd->track_results[(size_t)sel].album_id;
-                fallback_title = dd->track_results[(size_t)sel].album;
-            }
-
-            if (album_id.empty()) return TRUE;
-
-            HWND hwnd_copy = hwnd;
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Loading album art...");
-            std::thread([album_id, fallback_title, hwnd_copy]() {
-                try {
-                    abort_callback_impl abort_cb;
-                    auto details = g_qobuz_api.get_album_details(album_id.c_str(), abort_cb);
-                    std::string art_url = details.cover_url;
-                    std::string title = details.title.empty() ? fallback_title : details.title;
-                    fb2k::inMainThread([hwnd_copy, title, art_url]() {
-                        SetDlgItemTextW(hwnd_copy, IDC_STATUS_TEXT, L"");
-                        show_album_art_window(hwnd_copy, title, art_url);
-                    });
-                } catch (std::exception const& e) {
-                    auto* msg = new std::string(e.what());
-                    PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                }
-            }).detach();
-            return TRUE;
-        }
+        if (dd && on_action_button(hwnd, ctrl, selected_row(GetDlgItem(hwnd, IDC_RESULTS_LIST), dd->view->rows))) return TRUE;
         break;
     }
 
     case WM_NOTIFY: {
         auto* nm = reinterpret_cast<NMHDR*>(lParam);
         if (nm->idFrom == IDC_RESULTS_LIST && nm->code == NM_DBLCLK) {
-            // Double-click: add selected track to playlist and play
-            if (!dd) return 0;
-            HWND lv = GetDlgItem(hwnd, IDC_RESULTS_LIST);
-            int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
-            if (sel < 0) return 0;
-
-            if (dd->mode == MODE_TRACKS && (size_t)sel < dd->track_results.size()) {
-                std::vector<QobuzTrack> single = { dd->track_results[(size_t)sel] };
-                fb2k::inMainThread([single]() {
-                    add_tracks_to_playlist(single, true);
-                });
-            } else if (dd->mode == MODE_ALBUMS && (size_t)sel < dd->album_results.size()) {
-                // Expand album: load its tracks into the list
-                std::string album_id = dd->album_results[(size_t)sel].id;
-                HWND hwnd_copy = hwnd;
-                CheckDlgButton(hwnd, IDC_TYPE_TRACKS, BST_CHECKED);
-                CheckDlgButton(hwnd, IDC_TYPE_ALBUMS, BST_UNCHECKED);
-                dd->mode = MODE_TRACKS;
-                dd->sort_column = -1;
-                dd->sort_ascending = true;
-                setup_track_columns(GetDlgItem(hwnd, IDC_RESULTS_LIST));
-                SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"Loading album...");
-                std::thread([album_id, hwnd_copy]() {
-                    try {
-                        abort_callback_impl abort_cb;
-                        auto tracks = g_qobuz_api.get_album_tracks(album_id.c_str(), abort_cb);
-                        auto* heap = new std::vector<QobuzTrack>(std::move(tracks));
-                        PostMessageW(hwnd_copy, WM_SEARCH_RESULTS, 0, (LPARAM)heap);
-                    } catch (std::exception const& e) {
-                        auto* msg = new std::string(e.what());
-                        PostMessageW(hwnd_copy, WM_SEARCH_ERROR, 0, (LPARAM)msg);
-                    }
-                }).detach();
+            const auto item = dd ? selected_row(GetDlgItem(hwnd, IDC_RESULTS_LIST), dd->view->rows) : std::nullopt;
+            if (!item) return 0;
+            if (!item->id.empty()) {
+                on_action_button(hwnd, IDC_ACTION_PLAY, item);
+                return 0;
             }
-            return 0;
-        }
-        else if (nm->idFrom == IDC_RESULTS_LIST && nm->code == NM_RCLICK) {
-            int sel = ListView_GetNextItem(nm->hwndFrom, -1, LVNI_SELECTED);
-            if (sel != -1) {
-                HMENU hMenu = CreatePopupMenu();
-                AppendMenuW(hMenu, MF_STRING, IDC_ADD_PLAYLIST, L"Add to Playlist");
-                AppendMenuW(hMenu, MF_STRING, IDC_PLAY_NOW, L"Play Now");
-                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                if (dd && dd->mode == MODE_TRACKS) {
-                    AppendMenuW(hMenu, MF_STRING, IDC_TRACK_INFO, L"Track Properties...");
-                }
-                AppendMenuW(hMenu, MF_STRING, IDC_ALBUM_INFO, L"Album Properties...");
-                AppendMenuW(hMenu, MF_STRING, IDC_SHOW_ART, L"Show Album Art");
-                POINT pt;
-                GetCursorPos(&pt);
-                TrackPopupMenu(hMenu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
-                DestroyMenu(hMenu);
-            }
+            // Show the tracks of the album.
+            dd->view->filter = read_filter(hwnd);
+            dd->tracks.filter = {};
+            dd->tracks.results = {};
+            switch_to(hwnd, dd, dd->tracks);
+            start_loading(hwnd, dd, dd->tracks, L"Loading album...", [id = item->album_id](abort_callback& abort) {
+                SearchResults album{ g_qobuz_api.get_album_tracks(id, abort) };
+                album.total = album.fetched = (int)album.items.size();
+                return album;
+            });
             return 0;
         }
         else if (nm->idFrom == IDC_RESULTS_LIST && nm->code == LVN_COLUMNCLICK) {
             auto* nmlv = reinterpret_cast<LPNMLISTVIEW>(lParam);
             if (!dd) return 0;
 
-            if (dd->sort_column == nmlv->iSubItem) {
+            const int column = dd->shown_columns[nmlv->iSubItem];
+            if (dd->sort_column == column) {
                 dd->sort_ascending = !dd->sort_ascending;
             } else {
-                dd->sort_column = nmlv->iSubItem;
+                dd->sort_column = column;
                 dd->sort_ascending = true;
             }
 
@@ -1498,104 +1532,45 @@ static INT_PTR CALLBACK SearchDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         break;
     }
 
-    case WM_SEARCH_RESULTS: {
-        auto* results = reinterpret_cast<std::vector<QobuzTrack>*>(lParam);
-        if (dd && results) {
-            dd->raw_track_results = std::move(*results);
-            sort_and_refresh_tracks(hwnd, dd);
-        }
-        delete results;
-        return 0;
-    }
-
-    case WM_SEARCH_RESULTS + 0x10: {
-        // Album tracks loaded for add-to-playlist / play
-        bool play = (wParam != 0);
-        auto* tracks = reinterpret_cast<std::vector<QobuzTrack>*>(lParam);
-        if (tracks) {
-            std::vector<QobuzTrack> copy = std::move(*tracks);
-            delete tracks;
-            fb2k::inMainThread([copy, play]() {
-                add_tracks_to_playlist(copy, play);
-            });
-        }
-        wchar_t status[64];
-        _snwprintf_s(status, 64, L"Added album to playlist.");
-        SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, status);
-        return 0;
-    }
-
-    case WM_SEARCH_ALBUMS: {
-        auto* results = reinterpret_cast<std::vector<QobuzAlbum>*>(lParam);
-        if (dd && results) {
-            dd->raw_album_results = std::move(*results);
-            sort_and_refresh_albums(hwnd, dd);
-        }
-        delete results;
-        return 0;
-    }
-
-    case WM_SEARCH_ERROR: {
-        auto* msg = reinterpret_cast<std::string*>(lParam);
-        if (msg) {
-            std::wstring wmsg = to_wide(*msg);
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, wmsg.c_str());
-            delete msg;
-        }
-        return 0;
-    }
-
-    case WM_ALBUM_DETAILS: {
-        auto* details = reinterpret_cast<QobuzAlbumDetails*>(lParam);
-        if (details) {
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"");
-            INT_PTR ret = DialogBoxParamW(core_api::get_my_instance(),
-                                          MAKEINTRESOURCEW(IDD_QOBUZ_ALBUM_INFO),
-                                          hwnd, AlbumDetailsDlgProc, (LPARAM)details);
-            if (ret == -1) {
-                DWORD err = GetLastError();
-                pfc::string8 msg;
-                msg << "Failed to open Album Properties dialog. Error code: " << (unsigned)err;
-                popup_message::g_show(msg.c_str(), "Qobuz", popup_message::icon_error);
-            }
-            delete details;
-        }
-        return 0;
-    }
-
-    case WM_TRACK_DETAILS: {
-        auto* details = reinterpret_cast<QobuzTrackDetails*>(lParam);
-        if (details) {
-            SetDlgItemTextW(hwnd, IDC_STATUS_TEXT, L"");
-            DialogBoxParamW(core_api::get_my_instance(),
-                            MAKEINTRESOURCEW(IDD_QOBUZ_TRACK_INFO),
-                            hwnd, TrackDetailsDlgProc, (LPARAM)details);
-            delete details;
-        }
-        return 0;
-    }
-
     } // switch
     return FALSE;
 }
 
 // ---- Main-menu command ---------------------------------------------------
 
+// Creates the view from the dialog template, turned into a borderless child when `editing_layout` marks it as a panel.
+static HWND create_view(HWND parent, const std::function<bool()>* editing_layout) {
+    HINSTANCE instance = core_api::get_my_instance();
+    HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(IDD_QOBUZ_SEARCH), (LPCWSTR)RT_DIALOG);
+    if (!resource) return nullptr;
+    const auto* bytes = (const BYTE*)LockResource(LoadResource(instance, resource));
+    std::vector<BYTE> dialog(bytes, bytes + SizeofResource(instance, resource));
+
+    constexpr size_t style_offset = 12;  // in DLGTEMPLATEEX, after dlgVer, signature, helpID and exStyle
+    DWORD style;
+    memcpy(&style, &dialog[style_offset], sizeof(style));
+    style |= WS_CLIPCHILDREN;
+    if (editing_layout) {
+        style &= ~(WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX);
+        style |= WS_CHILD | WS_VISIBLE | DS_CONTROL;
+    }
+    memcpy(&dialog[style_offset], &style, sizeof(style));
+    return CreateDialogIndirectParamW(instance, (LPCDLGTEMPLATEW)dialog.data(), parent, SearchDlgProc, (LPARAM)editing_layout);
+}
+
+// Creates the search view as a child that fills a panel. While `editing_layout` says so, right-clicks go to the interface.
+static HWND create_search_child(HWND parent, std::function<bool()> editing_layout = [] { return false; }) {
+    return create_view(parent, &editing_layout);
+}
+
 static void open_search_dialog() {
-    if (g_search_hwnd) {
-        // Bring existing dialog to front instead of opening a second one
-        SetForegroundWindow(g_search_hwnd);
+    if (g_popup) {
+        SetForegroundWindow(g_popup);
         return;
     }
-
-    HINSTANCE hInst = core_api::get_my_instance();
-    HWND      wndParent = core_api::get_main_window();
-
-    HWND hwnd = CreateDialogParamW(hInst, MAKEINTRESOURCEW(IDD_QOBUZ_SEARCH),
-        wndParent, SearchDlgProc, 0);
-
-    if (hwnd)
-        ShowWindow(hwnd, SW_SHOW);
+    g_popup = create_view(core_api::get_main_window(), nullptr);
+    if (g_popup)
+        ShowWindow(g_popup, SW_SHOW);
     else
         popup_message::g_show("Failed to create Qobuz search dialog.", "Qobuz", popup_message::icon_error);
 }
@@ -1607,23 +1582,35 @@ static mainmenu_group_popup_factory g_mainmenu_group(
 
 class qobuz_mainmenu_commands : public mainmenu_commands {
 public:
-    enum { cmd_search = 0, cmd_total };
+    enum { cmd_search = 0, cmd_sync, cmd_reports, cmd_total };
 
     t_uint32 get_command_count() override { return cmd_total; }
 
     GUID get_command(t_uint32 idx) override {
         if (idx == cmd_search) return guid_cmd_search;
+        if (idx == cmd_sync) return guid_cmd_sync;
+        if (idx == cmd_reports) return guid_cmd_reports;
         uBugCheck();
     }
 
     void get_name(t_uint32 idx, pfc::string_base& out) override {
         if (idx == cmd_search) out = "Search...";
+        else if (idx == cmd_sync) out = "Sync hearts to library";
+        else if (idx == cmd_reports) out = "Play reports...";
         else uBugCheck();
     }
 
     bool get_description(t_uint32 idx, pfc::string_base& out) override {
         if (idx == cmd_search) {
             out = "Search Qobuz for tracks and albums and add them to a playlist.";
+            return true;
+        }
+        if (idx == cmd_sync) {
+            out = "Updates your Qobuz library to match your hearts.";
+            return true;
+        }
+        if (idx == cmd_reports) {
+            out = "Choose what Qobuz is told about the tracks you play.";
             return true;
         }
         return false;
@@ -1633,8 +1620,88 @@ public:
 
     void execute(t_uint32 idx, service_ptr_t<service_base>) override {
         if (idx == cmd_search) open_search_dialog();
+        else if (idx == cmd_sync) sync_library(core_api::get_main_window(), [](const char* result) { popup_message::g_show(result, "Qobuz library"); });
+        else if (idx == cmd_reports) ui_control::get()->show_preferences(guid_reports_page);
         else uBugCheck();
     }
 };
 
 static mainmenu_commands_factory_t<qobuz_mainmenu_commands> g_qobuz_mainmenu_factory;
+
+// ---- The search view as a panel. Each interface has its own way to register one ----
+
+namespace {
+
+constexpr const char* panel_name = "Qobuz Search";
+constexpr GUID guid_panel = { 0x6b1f0c92, 0xd35e, 0x47a8, { 0xb4, 0x1d, 0x87, 0x2e, 0x5a, 0xf6, 0x09, 0xc3 } };
+
+class ColumnsPanel : public uie::container_uie_window_v3 {
+public:
+    const GUID& get_extension_guid() const override { return guid_panel; }
+    void get_name(pfc::string_base& out) const override { out = panel_name; }
+    void get_category(pfc::string_base& out) const override { out = "Panels"; }
+    unsigned get_type() const override { return uie::type_panel; }
+    uie::container_window_v3_config get_window_config() override { return { L"foo_qobuz_search_panel", false }; }
+
+    LRESULT on_message(HWND wnd, UINT message, WPARAM wp, LPARAM lp) override {
+        switch (message) {
+        case WM_CREATE:
+            m_view = create_search_child(wnd);
+            return m_view ? 0 : -1;
+        case WM_DESTROY:
+            m_view = nullptr;
+            return 0;
+        case WM_SIZE:
+            SetWindowPos(m_view, nullptr, 0, 0, LOWORD(lp), HIWORD(lp), SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        case WM_SETFOCUS:
+            SetFocus(m_view);
+            return 0;
+        case WM_ERASEBKGND:
+            return TRUE;
+        }
+        return DefWindowProcW(wnd, message, wp, lp);
+    }
+
+private:
+    HWND m_view = nullptr;
+};
+
+uie::window_factory<ColumnsPanel> g_columns_panel;
+
+class DefaultPanelInstance : public ui_element_instance {
+public:
+    DefaultPanelInstance(HWND parent, ui_element_instance_callback::ptr host)
+        : m_view(create_search_child(parent, [host] { return host->is_edit_mode_enabled(); })) {}
+    ~DefaultPanelInstance() {
+        if (IsWindow(m_view)) DestroyWindow(m_view);
+    }
+    HWND get_wnd() override { return m_view; }
+    void set_configuration(ui_element_config::ptr) override {}
+    ui_element_config::ptr get_configuration() override { return ui_element_config::g_create_empty(guid_panel); }
+    GUID get_guid() override { return guid_panel; }
+    GUID get_subclass() override { return ui_element_subclass_utility; }
+
+private:
+    HWND m_view;
+};
+
+class DefaultPanel : public ui_element {
+public:
+    GUID get_guid() override { return guid_panel; }
+    GUID get_subclass() override { return ui_element_subclass_utility; }
+    void get_name(pfc::string_base& out) override { out = panel_name; }
+    bool get_description(pfc::string_base& out) override {
+        out = "Searches Qobuz for albums and tracks.";
+        return true;
+    }
+    ui_element_instance::ptr instantiate(HWND parent, ui_element_config::ptr, ui_element_instance_callback::ptr host) override {
+        return fb2k::service_new<DefaultPanelInstance>(parent, host);
+    }
+    ui_element_config::ptr get_default_configuration() override { return ui_element_config::g_create_empty(guid_panel); }
+    ui_element_children_enumerator_ptr enumerate_children(ui_element_config::ptr) override { return nullptr; }
+};
+
+service_factory_single_t<DefaultPanel> g_default_panel;
+
+}  // namespace

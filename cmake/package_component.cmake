@@ -12,6 +12,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
+get_filename_component(OUTPUT "${OUTPUT}" ABSOLUTE)
 get_filename_component(_output_dir "${OUTPUT}" DIRECTORY)
 set(_staging "${_output_dir}/_fb2k_component_staging")
 

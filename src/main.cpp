@@ -6,10 +6,11 @@
 
 DECLARE_COMPONENT_VERSION(
     "Qobuz Streaming",
-    "0.1.4",
+    FOO_QOBUZ_VERSION,
     "Streams music from Qobuz.\n"
-    "Configure credentials under Advanced Preferences > Tools > Qobuz.\n"
-    "Use View > Qobuz > Search... to search and add tracks to a playlist."
+    "Set it up under Preferences > Tools > Qobuz.\n"
+    "Use View > Qobuz > Search... to search and add tracks to a playlist.\n\n"
+    "Contains JSON for Modern C++, Copyright (c) 2013-2023 Niels Lohmann, MIT License, https://github.com/nlohmann/json"
 );
 
 VALIDATE_COMPONENT_FILENAME("foo_qobuz.dll");

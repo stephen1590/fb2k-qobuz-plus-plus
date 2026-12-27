@@ -1,8 +1,11 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.24)
 project(foo_qobuz CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# The release workflow passes the tag's number.
+set(FOO_QOBUZ_VERSION "dev" CACHE STRING "Version foobar2000 shows for the plugin")
 
 # ---- Architecture detection ----------------------------------------------
 # CMAKE_SYSTEM_PROCESSOR is set by the toolchain file (x86_64 or x86).
@@ -13,67 +16,6 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(i[3-6]86|x86)$" OR
     set(TARGET_ARCH_X86 TRUE)
 else()
     set(TARGET_ARCH_X86 FALSE)
-endif()
-
-# ---- xwin auto-download --------------------------------------------------
-# When cross-compiling on Linux, the MSVC headers and Windows SDK libs are
-# provided by xwin. If the expected lib directory is absent, CMake can
-# download and splat them automatically via the `xwin` CLI tool.
-#
-# Options:
-#   XWIN_DIR             - Path where xwin has been splatted (default: ~/xwin).
-#                          Also settable via -DXWIN_DIR= on the cmake command line.
-#   XWIN_AUTO_DOWNLOAD   - Download missing xwin libs automatically (default: ON).
-#   XWIN_ACCEPT_LICENSE  - Must be set to ON to allow auto-download; this implies
-#                          acceptance of the Microsoft Visual C++ license distributed
-#                          through xwin. See: https://visualstudio.microsoft.com/license-terms/vs2022-clt-build-tools/
-#
-if(CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    set(XWIN_DIR "${CMAKE_SOURCE_DIR}/.deps/xwin" CACHE PATH
-        "Path to xwin splatted MSVC headers and Windows SDK libs")
-    option(XWIN_AUTO_DOWNLOAD
-        "Automatically download missing Windows SDK headers/libs via xwin" ON)
-    option(XWIN_ACCEPT_LICENSE
-        "Accept the Microsoft Visual C++ license required for xwin auto-download" OFF)
-
-    if(TARGET_ARCH_X86)
-        set(_XWIN_CHECK_ARCH "x86")
-    else()
-        set(_XWIN_CHECK_ARCH "x86_64")
-    endif()
-
-    if(XWIN_AUTO_DOWNLOAD AND NOT EXISTS "${XWIN_DIR}/crt/lib/${_XWIN_CHECK_ARCH}")
-        if(NOT XWIN_ACCEPT_LICENSE)
-            message(FATAL_ERROR
-                "Windows SDK headers not found at XWIN_DIR=${XWIN_DIR} and "
-                "XWIN_ACCEPT_LICENSE is OFF.\n"
-                "To auto-download, review the Microsoft Visual C++ license at:\n"
-                "  https://visualstudio.microsoft.com/license-terms/vs2022-clt-build-tools/\n"
-                "then re-run CMake with -DXWIN_ACCEPT_LICENSE=ON.")
-        endif()
-        find_program(XWIN_EXECUTABLE xwin
-            DOC "xwin tool for downloading and splatting MSVC headers")
-        if(NOT XWIN_EXECUTABLE)
-            message(FATAL_ERROR
-                "xwin not found. Install it from https://github.com/Jake-Shadle/xwin "
-                "or provide pre-splatted headers at XWIN_DIR=${XWIN_DIR}.")
-        endif()
-        message(STATUS "Downloading Windows SDK headers to ${XWIN_DIR} via xwin ...")
-        # Always splat both arches together — xwin replaces the output dir per run,
-        # so separate invocations would overwrite each other.
-        execute_process(
-            COMMAND "${XWIN_EXECUTABLE}"
-                --accept-license
-                --arch x86 --arch x86_64
-                --cache-dir "${CMAKE_SOURCE_DIR}/.deps/xwin-cache"
-                splat --output "${XWIN_DIR}"
-            RESULT_VARIABLE _XWIN_RESULT
-        )
-        if(NOT _XWIN_RESULT EQUAL 0)
-            message(FATAL_ERROR "xwin exited with code ${_XWIN_RESULT}")
-        endif()
-        message(STATUS "xwin download complete.")
-    endif()
 endif()
 
 # ---- Compile definitions -------------------------------------------------
@@ -91,6 +33,7 @@ add_compile_definitions(
     FOOBAR2000_TARGET_VERSION=82
     _CRT_SECURE_NO_WARNINGS
     _CRT_NONSTDC_NO_WARNINGS
+    "FOO_QOBUZ_VERSION=\"${FOO_QOBUZ_VERSION}\""
 )
 if(NOT TARGET_ARCH_X86)
     add_compile_definitions(WIN64 _WIN64)
@@ -195,16 +138,30 @@ set(SDK_CLIENT_SRC
 # ---- Plugin sources ------------------------------------------------------
 set(PLUGIN_SRCS
     src/main.cpp
+    src/qobuz_actions.cpp
     src/qobuz_api.cpp
     src/qobuz_bundle.cpp
     src/qobuz_input.cpp
+    src/qobuz_library.cpp
     src/qobuz_playlist_loader.cpp
     src/qobuz_prefs.cpp
     src/qobuz_search.cpp
     src/foo_qobuz.rc
 )
 
+include(cmake/nlohmann_json.cmake)
+
+# Registers the search as a Columns UI panel.
+FetchContent_Declare(columns_ui_sdk
+    URL https://github.com/reupen/columns_ui-sdk/archive/refs/tags/v8.1.0.tar.gz
+    URL_HASH SHA256=0a2daf72c9bd4198e5dc217de42f1e9ad45b87a0d5adcf0b6b7dd01413b709a1
+    SOURCE_DIR "${CMAKE_SOURCE_DIR}/.deps/columns_ui-sdk"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(columns_ui_sdk)
+file(GLOB COLUMNS_UI_SDK_SRCS "${columns_ui_sdk_SOURCE_DIR}/*.cpp")
+
 add_library(foo_qobuz SHARED
+    ${COLUMNS_UI_SDK_SRCS}
     ${SDK_PFC_SRCS}
     ${SDK_FB2K_ALL}
     ${SDK_CLIENT_SRC}
@@ -219,7 +176,7 @@ target_include_directories(foo_qobuz PRIVATE
     ${SDK_DIR}                          # for <pfc/...>
     ${SDK_DIR}/foobar2000               # for <SDK/...> and <helpers/...>
     ${CMAKE_SOURCE_DIR}/src             # for resource.h, stdafx.h
-    ${CMAKE_SOURCE_DIR}/third_party     # for <nlohmann/json.hpp>
+    ${CMAKE_SOURCE_DIR}/.deps           # for <columns_ui-sdk/...> and <nlohmann/json.hpp>
 )
 
 # ---- Compiler flags ------------------------------------------------------
@@ -269,7 +226,7 @@ if(IS_MSVC_LIKE)
     endif()
     target_link_libraries(foo_qobuz PRIVATE
         wininet.lib winhttp.lib comctl32.lib comdlg32.lib shell32.lib ole32.lib
-        oleaut32.lib gdiplus.lib
+        oleaut32.lib gdiplus.lib gdi32.lib dwrite.lib
         uuid.lib shlwapi.lib winmm.lib
         # shared.dll import library — provides SHARED_EXPORT functions (uCharLower, etc.)
         "${_FB2K_SHARED_LIB}"

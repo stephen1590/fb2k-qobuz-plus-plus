@@ -60,17 +60,32 @@ public:
         return true;
     }
 
-    void set_html(const std::string& html_body) {
-        if (!m_webBrowser) return;
+    // False when the installed browser control cannot show anything.
+    bool set_html(const std::string& html_body) {
+        if (!m_webBrowser) return false;
+        bool shown = false;
+
+        LOGFONTW font = {};
+        GetObjectW((HFONT)SendMessageW(GetParent(m_hwnd), WM_GETFONT, 0, 0), sizeof(font), &font);
+        const std::string family = std::string("'") + pfc::stringcvt::string_utf8_from_wide(font.lfFaceName).get_ptr() + "'";
+        const int pixels = font.lfHeight ? std::abs(font.lfHeight) : 13;
+
+        const auto config = ui_config_manager::get();
+        auto colour = [&](int index) {
+            const COLORREF c = config->getSysColor(index);
+            char text[8];
+            std::snprintf(text, sizeof(text), "#%02x%02x%02x", GetRValue(c), GetGValue(c), GetBValue(c));
+            return std::string(text);
+        };
 
         // Build HTML document with modern UTF-8 meta and clean typography
         std::string full_html =
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\" /><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\" />"
             "<style>"
-            "body { font-family: 'Segoe UI', Meiryo, sans-serif; font-size: 13px; line-height: 1.5; color: #222; background: #fff; margin: 8px; }"
+            "html { overflow: auto; }"
+            "body { font-family: " + family + ", 'Segoe UI', Meiryo, sans-serif; font-size: " + std::to_string(pixels) + "px; line-height: 1.5; color: " + colour(COLOR_WINDOWTEXT) + "; background: " + colour(COLOR_WINDOW) + "; margin: 8px; }"
             "p { margin: 0 0 8px 0; }"
-            "a { color: #0066cc; text-decoration: none; }"
-            "a:hover { text-decoration: underline; }"
+            "a { color: inherit; }"
             "</style></head><body>"
             + html_body
             + "</body></html>";
@@ -92,7 +107,7 @@ public:
                     v->bstrVal = bstr;
                     SafeArrayUnaccessData(sa);
 
-                    pDoc->write(sa);
+                    shown = SUCCEEDED(pDoc->write(sa));
                     pDoc->close();
                     SafeArrayDestroy(sa);
                 } else {
@@ -106,6 +121,7 @@ public:
         } else {
             SysFreeString(bstr);
         }
+        return shown;
     }
 
     void resize(int cx, int cy) {
@@ -219,7 +235,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetHostInfo(DOCHOSTUIINFO* pInfo) override {
         if (!pInfo) return E_POINTER;
         pInfo->cbSize = sizeof(DOCHOSTUIINFO);
-        pInfo->dwFlags = DOCHOSTUIFLAG_NO3DBORDER | DOCHOSTUIFLAG_THEME | DOCHOSTUIFLAG_SCROLL_NO;
+        pInfo->dwFlags = DOCHOSTUIFLAG_NO3DBORDER | DOCHOSTUIFLAG_THEME;
         pInfo->dwDoubleClick = DOCHOSTUIDBLCLK_DEFAULT;
         return S_OK;
     }
@@ -254,6 +270,7 @@ inline LRESULT CALLBACK HtmlHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (!host->create()) {
             host->Release();
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return -1;  // no window, so the plain text stays in view
         }
         return 0;
     }
@@ -266,9 +283,9 @@ inline LRESULT CALLBACK HtmlHostWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_HTMLVIEW_SETHTML: {
         if (host && lp) {
             const char* html = reinterpret_cast<const char*>(lp);
-            host->set_html(html);
+            return host->set_html(html);
         }
-        return 0;
+        return FALSE;
     }
     case WM_DESTROY: {
         if (host) {

@@ -5,41 +5,63 @@
 #include "winres.h"
 #include "resource.h"
 
-IDD_QOBUZ_SEARCH DIALOGEX 0, 0, 480, 300
-STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
+// Shared by the popup and the panel. Positions are set in code, so only the overall size counts here.
+IDD_QOBUZ_SEARCH DIALOGEX 0, 0, 560, 340
+STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX
 CAPTION "Qobuz Search"
-FONT 12, "Calibri", 500, 0, 0x1
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
-    LTEXT           "Search:", -1, 7, 9, 30, 8
-    EDITTEXT        IDC_SEARCH_EDIT, 38, 7, 350, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    PUSHBUTTON      "Search", IDC_SEARCH_BTN, 393, 7, 80, 14, WS_TABSTOP
+    LTEXT           "Search Qobuz for", IDC_SEARCH_HEADING, 0, 0, 0, 0, SS_CENTERIMAGE
+    LTEXT           "Keywords", IDC_SEARCH_LBL_KEYS, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_SEARCH_EDIT, 0, 0, 0, 0, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Artist", IDC_SEARCH_LBL_ARTIST, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_SEARCH_ARTIST, 0, 0, 0, 0, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Title", IDC_SEARCH_LBL_TITLE, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_SEARCH_TITLE, 0, 0, 0, 0, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Label", IDC_SEARCH_LBL_LABEL, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_SEARCH_LABEL, 0, 0, 0, 0, ES_AUTOHSCROLL | WS_TABSTOP
+    AUTORADIOBUTTON "Albums", IDC_TYPE_ALBUMS, 0, 0, 0, 0, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "Tracks", IDC_TYPE_TRACKS, 0, 0, 0, 0
+    PUSHBUTTON      "Search", IDC_SEARCH_BTN, 0, 0, 0, 0, WS_GROUP | WS_TABSTOP
 
-    CONTROL         "Tracks", IDC_TYPE_TRACKS, "Button",
-                    BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 7, 27, 40, 10
-    CONTROL         "Albums", IDC_TYPE_ALBUMS, "Button",
-                    BS_AUTORADIOBUTTON | WS_TABSTOP, 52, 27, 40, 10
-    AUTOCHECKBOX    "Hi-Res only", IDC_CHECK_HIRES, 98, 27, 52, 10, WS_TABSTOP
+    PUSHBUTTON      "", IDC_FILTER_TOGGLE, 0, 0, 0, 0, WS_TABSTOP
+    LTEXT           "", IDC_STATUS_TEXT, 0, 0, 0, 0, SS_CENTERIMAGE
 
-    LTEXT           "", IDC_STATUS_TEXT, 155, 27, 318, 10
+    LTEXT           "Contains", IDC_FILTER_LBL_TEXT, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_FILTER_TEXT, 0, 0, 0, 0, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "Genre", IDC_FILTER_LBL_GENRE, 0, 0, 0, 0, SS_CENTERIMAGE
+    COMBOBOX        IDC_FILTER_GENRE, 0, 0, 0, 160, CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Label", IDC_FILTER_LBL_LABEL, 0, 0, 0, 0, SS_CENTERIMAGE
+    COMBOBOX        IDC_FILTER_LABEL, 0, 0, 0, 160, CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Year", IDC_FILTER_LBL_YEAR, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_FILTER_YEAR_FROM, 0, 0, 0, 0, ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    LTEXT           "to", IDC_FILTER_LBL_TO, 0, 0, 0, 0, SS_CENTERIMAGE
+    EDITTEXT        IDC_FILTER_YEAR_TO, 0, 0, 0, 0, ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    LTEXT           "Quality", IDC_FILTER_LBL_QUAL, 0, 0, 0, 0, SS_CENTERIMAGE
+    COMBOBOX        IDC_FILTER_QUALITY, 0, 0, 0, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Clear", IDC_FILTER_CLEAR, 0, 0, 0, 0, WS_TABSTOP
 
     CONTROL         "", IDC_RESULTS_LIST, "SysListView32",
-                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP | WS_VSCROLL,
-                    7, 40, 466, 235
+                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0
 
-    PUSHBUTTON      "Add to Playlist", IDC_ADD_PLAYLIST, 7, 282, 75, 14, WS_TABSTOP
-    PUSHBUTTON      "Play Now", IDC_PLAY_NOW, 86, 282, 55, 14, WS_TABSTOP
-    PUSHBUTTON      "Album Info...", IDC_ALBUM_INFO, 145, 282, 65, 14, WS_TABSTOP
-    PUSHBUTTON      "Close", IDC_CLOSE_BTN, 397, 282, 76, 14, WS_TABSTOP
+    // The names of action buttons are filled in by name_action_buttons.
+    PUSHBUTTON      "", IDC_ACTION_PLAYLIST, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_PLAY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_LIBRARY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_HEART, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_ALBUM, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_MORE, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "Close", IDC_CLOSE_BTN, 0, 0, 0, 0, WS_TABSTOP
 END
 
 IDD_QOBUZ_ALBUM_INFO DIALOGEX 0, 0, 580, 380
 STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
 CAPTION "Album Properties"
-FONT 9, "Segoe UI", 400, 0, 0x1
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     CONTROL         "", IDC_ALBUM_INFO_ART, "Static",
                     SS_OWNERDRAW | WS_CHILD | WS_VISIBLE, 10, 10, 160, 160
-    PUSHBUTTON      "Show Album Art", IDC_ALBUM_INFO_ART_BTN, 10, 175, 75, 14, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_ART, 10, 175, 75, 14, WS_TABSTOP
 
     LTEXT           "Title:", IDC_ALBUM_INFO_LBL_TITLE, 180, 10, 45, 8
     EDITTEXT        IDC_ALBUM_INFO_TITLE, 230, 8, 310, 12, ES_AUTOHSCROLL | ES_READONLY
@@ -62,21 +84,28 @@ BEGIN
     LTEXT           "Copyright:", IDC_ALBUM_INFO_LBL_COPYRIGHT, 180, 136, 45, 8
     EDITTEXT        IDC_ALBUM_INFO_COPYRIGHT, 230, 134, 310, 12, ES_AUTOHSCROLL | ES_READONLY
 
-    LTEXT           "Credits & Performers:", IDC_ALBUM_INFO_LBL_CREDITS, 10, 195, 120, 8
+    LTEXT           "Credits && Performers:", IDC_ALBUM_INFO_LBL_CREDITS, 10, 195, 120, 8
     EDITTEXT        IDC_ALBUM_INFO_CREDITS, 10, 205, 160, 110, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
+
+    CONTROL         "", IDC_ALBUM_INFO_TRACKS, "SysListView32",
+                    LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 0, 0, 0, 0
 
     LTEXT           "Description / Review:", IDC_ALBUM_INFO_LBL_DESC, 180, 150, 120, 8
     EDITTEXT        IDC_ALBUM_INFO_DESC, 180, 160, 360, 155, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER
 
-    PUSHBUTTON      "Add to Playlist", IDC_ALBUM_INFO_PLAYLIST_BTN, 10, 320, 85, 14, WS_TABSTOP
-    PUSHBUTTON      "Open in Web", IDC_ALBUM_INFO_WEB_BTN, 100, 320, 80, 14, WS_TABSTOP
-    PUSHBUTTON      "Close", IDCANCEL, 475, 320, 65, 14, WS_TABSTOP
+    LTEXT           "", IDC_STATUS_TEXT, 0, 0, 0, 0, SS_NOPREFIX
+    PUSHBUTTON      "", IDC_ACTION_PLAYLIST, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_PLAY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_LIBRARY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_HEART, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_WEB, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "Close", IDCANCEL, 0, 0, 0, 0, WS_TABSTOP
 END
 
-IDD_QOBUZ_TRACK_INFO DIALOGEX 0, 0, 420, 290
+IDD_QOBUZ_TRACK_INFO DIALOGEX 0, 0, 420, 320
 STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
 CAPTION "Track Properties"
-FONT 9, "Segoe UI", 400, 0, 0x1
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     LTEXT           "Title:", -1, 10, 10, 45, 8
     EDITTEXT        IDC_TRACK_INFO_TITLE, 60, 8, 350, 12, ES_AUTOHSCROLL | ES_READONLY
@@ -111,27 +140,85 @@ BEGIN
     LTEXT           "Copyright:", -1, 10, 152, 45, 8
     EDITTEXT        IDC_TRACK_INFO_COPYRIGHT, 60, 150, 350, 12, ES_AUTOHSCROLL | ES_READONLY
 
-    LTEXT           "Performers & Credits:", -1, 10, 168, 120, 8
+    LTEXT           "Performers && Credits:", -1, 10, 168, 120, 8
     EDITTEXT        IDC_TRACK_INFO_PERFORMERS, 10, 178, 400, 80, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL
 
-    PUSHBUTTON      "Add to Playlist", IDC_TRACK_INFO_PLAYLIST_BTN, 10, 266, 75, 14, WS_TABSTOP
-    PUSHBUTTON      "Show Album Art", IDC_TRACK_INFO_ART_BTN, 90, 266, 75, 14, WS_TABSTOP
-    PUSHBUTTON      "Open in Web", IDC_TRACK_INFO_WEB_BTN, 170, 266, 70, 14, WS_TABSTOP
-    PUSHBUTTON      "Close", IDCANCEL, 355, 266, 55, 14, WS_TABSTOP
+    LTEXT           "", IDC_STATUS_TEXT, 0, 0, 0, 0, SS_NOPREFIX
+    PUSHBUTTON      "", IDC_ACTION_PLAYLIST, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_PLAY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_LIBRARY, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_HEART, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_ALBUM, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_ART, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "", IDC_ACTION_WEB, 0, 0, 0, 0, WS_TABSTOP
+    PUSHBUTTON      "Close", IDCANCEL, 0, 0, 0, 0, WS_TABSTOP
 END
 
 IDD_QOBUZ_ART_VIEWER DIALOGEX 0, 0, 320, 320
 STYLE DS_SETFONT | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME
 CAPTION "Album Art"
-FONT 9, "Segoe UI", 400, 0, 0x1
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     CONTROL         "", IDC_ART_VIEWER_IMAGE, "Static",
                     SS_OWNERDRAW | WS_CHILD | WS_VISIBLE, 0, 0, 320, 320
 END
 
-IDD_QOBUZ_PREFS DIALOGEX 0, 0, 320, 150
-STYLE DS_SETFONT | DS_FIXEDSYS | DS_CONTROL | WS_CHILD | WS_VISIBLE
-FONT 10, "Noto Sans CJK JP", 400, 0, 0x1
+IDD_QOBUZ_LIBRARY DIALOGEX 0, 0, 330, 285
+STYLE DS_SETFONT | DS_FIXEDSYS | DS_CONTROL | WS_CHILD
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "Library folder", -1, 7, 7, 200, 9
+    EDITTEXT        IDC_LIB_FOLDER, 7, 18, 250, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Browse...", IDC_LIB_BROWSE, 262, 18, 58, 14, WS_TABSTOP
+    LTEXT           "The Qobuz folder inside it holds what you hearted on Qobuz and albums you add with Add Album to Library.\nSyncing adds and removes what you hearted. It never removes albums you added.\nThe files are small links. The music always streams from Qobuz.", -1, 7, 36, 313, 37, SS_NOPREFIX
+    LTEXT           "", IDC_LIB_STATUS, 7, 76, 313, 19, SS_NOPREFIX
+
+    LTEXT           "Folder structure inside the Qobuz folder", -1, 7, 97, 250, 9
+    EDITTEXT        IDC_LIB_STRUCTURE, 7, 108, 313, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_LIB_EXAMPLE, 7, 126, 313, 18, SS_NOPREFIX
+    LTEXT           "Uses foobar2000 title formatting. A slash starts a new folder.", -1, 7, 145, 313, 9
+
+    LTEXT           "Copy from your Qobuz hearts", -1, 7, 162, 200, 9
+    AUTOCHECKBOX    "Albums", IDC_LIB_ALBUMS, 7, 173, 50, 11
+    AUTOCHECKBOX    "Artists (everything they released)", IDC_LIB_ARTISTS, 62, 173, 140, 11
+    AUTOCHECKBOX    "Songs", IDC_LIB_SONGS, 207, 173, 50, 11
+    PUSHBUTTON      "Sync now", IDC_LIB_SYNC, 7, 190, 90, 16, WS_TABSTOP
+    LTEXT           "Updates the library to match your hearts. Never changes your Qobuz account. Also under View > Qobuz.", -1, 104, 190, 216, 18
+    PUSHBUTTON      "Rebuild folders", IDC_LIB_REBUILD, 7, 212, 90, 16, WS_TABSTOP
+    LTEXT           "Moves saved albums to match the structure above.", -1, 104, 215, 216, 18
+    PUSHBUTTON      "Refresh details", IDC_LIB_REFRESH, 7, 234, 90, 16, WS_TABSTOP
+    LTEXT           "Downloads every album's details from Qobuz again.", -1, 104, 237, 216, 18
+    LTEXT           "", IDC_LIB_RESULT, 7, 256, 313, 27, SS_NOPREFIX
+END
+
+// Each link goes to a page that shows the message described next to it.
+IDD_QOBUZ_REPORTS DIALOGEX 0, 0, 330, 292
+STYLE DS_SETFONT | DS_FIXEDSYS | DS_CONTROL | WS_CHILD
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
+BEGIN
+    LTEXT           "Off until you tick them. Everything a report holds is listed below its box, with a link to check it.", -1, 7, 7, 313, 18
+
+    AUTOCHECKBOX    "What you play", IDC_REP_STARTS, 7, 29, 313, 11
+    LTEXT           "Sent once you heard half the track, or 4 minutes: its Qobuz track number, the time it started, the audio quality and your account number. Kept and tried again if it cannot be sent.", -1, 19, 41, 301, 18
+    CONTROL         "<a href=""https://github.com/PhilipVinc/pibuz/issues/21"">See this message (reportStreamingStart)</a>", -1, "SysLink", WS_TABSTOP, 19, 60, 301, 10
+
+    AUTOCHECKBOX    "How long you listened", IDC_REP_LENGTHS, 7, 77, 313, 11
+    LTEXT           "Sent when a track ends, however much you heard: the code Qobuz gave that stream, the start time, the seconds you heard, and the name and version of this plugin. Three more fields are always the same: an empty session code, online: yes, local file: no. Skipped parts do not count. What cannot be sent is kept and tried again.", -1, 19, 89, 301, 36
+    CONTROL         "<a href=""https://github.com/PhilipVinc/pibuz/issues/21"">See this message (reportStreamingEndJson)</a>", -1, "SysLink", WS_TABSTOP, 19, 126, 301, 10
+
+    LTEXT           "Also sent, without a box", -1, 7, 143, 313, 9
+    LTEXT           "Everything the plugin asks Qobuz carries your sign-in token. Playing asks for a track in a quality. Hearting and unhearting send the number of the track, album or artist, and only when you choose to.", -1, 19, 154, 301, 27
+    CONTROL         "<a href=""https://web.archive.org/web/20180611030533/https://github.com/Qobuz/api-documentation#signed-requests-authentification-"">Playing (track/getFileUrl)</a>   <a href=""https://cljdoc.org/d/audiogum/clj-qobuz/0.1.15/api/clj-qobuz.favorite"">Hearting (favorite/create, favorite/delete)</a>", -1, "SysLink", WS_TABSTOP, 19, 182, 301, 10
+
+    LTEXT           "Qobuz's own instructions said apps must report every play. It has since taken them down, and they never listed today's fields. The two report links go to an independent look at what Qobuz's web player sends. Tick both to give artists the best chance of being credited. Qobuz does not say how it counts plays.", -1, 7, 199, 313, 36
+    CONTROL         "<a href=""https://web.archive.org/web/20180611030533/https://github.com/Qobuz/api-documentation#reporting-of-audio-streams"">Qobuz's instructions, as archived in 2018</a>", -1, "SysLink", WS_TABSTOP, 7, 237, 313, 10
+
+    LTEXT           "", IDC_REP_STATUS, 7, 254, 313, 18, SS_NOPREFIX
+END
+
+IDD_QOBUZ_PREFS DIALOGEX 0, 0, 320, 190
+STYLE DS_SETFONT | DS_FIXEDSYS | DS_CONTROL | WS_CHILD
+FONT 8, "MS Shell Dlg", 400, 0, 0x1
 BEGIN
     LTEXT           "Auth token:", -1, 7, 9, 55, 8
     EDITTEXT        IDC_PREFS_AUTH_EDIT, 65, 7, 248, 14, ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP
@@ -152,6 +239,10 @@ BEGIN
     LTEXT           "App ID and Secret are auto-fetched. Set these only if auto-fetch fails.",
                     -1, 14, 98, 292, 8
 
-    LTEXT           "Max search results:", -1, 14, 116, 48, 8
-    EDITTEXT        IDC_PREFS_LIMIT_EDT, 65, 114, 40, 14, ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+    LTEXT           "Max search results:", -1, 14, 116, 68, 8
+    EDITTEXT        IDC_PREFS_LIMIT_EDT, 85, 114, 40, 14, ES_AUTOHSCROLL | ES_NUMBER | WS_TABSTOP
+
+    AUTOCHECKBOX    "Detailed log", IDC_PREFS_LOG_CHK, 14, 135, 292, 11
+    LTEXT           "Writes every request to Qobuz and what each sync did to View > Console. Leaves out your token, account number and stream codes. Shows your searches and library folder.",
+                    -1, 26, 147, 280, 28
 END
